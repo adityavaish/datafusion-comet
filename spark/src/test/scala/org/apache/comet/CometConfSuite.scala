@@ -19,9 +19,76 @@
 
 package org.apache.comet
 
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Paths}
+import java.util.concurrent.TimeUnit
+
+import scala.jdk.CollectionConverters._
+
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.internal.SQLConf
+
+object OperatorIncompatEnvProbe {
+  def main(args: Array[String]): Unit = {
+    // Unset SQLConf should inherit the env-var defaults on both registered operators.
+    val unsetConf = new SQLConf
+    require(
+      CometConf.COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT.get(unsetConf),
+      "Expected DataWritingCommandExec ConfigEntry default to be true from env var")
+    require(
+      CometConf.isOperatorAllowIncompat("DataWritingCommandExec", unsetConf),
+      "Expected isOperatorAllowIncompat(DataWritingCommandExec) to honor env var")
+    require(
+      CometConf.COMET_OPERATOR_WRITE_FILES_ALLOW_INCOMPAT.get(unsetConf),
+      "Expected WriteFilesExec ConfigEntry default to be true from env var")
+    require(
+      CometConf.isOperatorAllowIncompat("WriteFilesExec", unsetConf),
+      "Expected isOperatorAllowIncompat(WriteFilesExec) to honor env var")
+
+    // Explicit SQLConf values must override the env-var defaults.
+    val overrideFalseConf = new SQLConf
+    overrideFalseConf.setConfString(
+      CometConf.COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT.key,
+      "false")
+    overrideFalseConf.setConfString(
+      CometConf.COMET_OPERATOR_WRITE_FILES_ALLOW_INCOMPAT.key,
+      "false")
+    require(
+      !CometConf.isOperatorAllowIncompat("DataWritingCommandExec", overrideFalseConf),
+      "Expected explicit SQLConf=false to override DataWritingCommandExec env var")
+    require(
+      !CometConf.isOperatorAllowIncompat("WriteFilesExec", overrideFalseConf),
+      "Expected explicit SQLConf=false to override WriteFilesExec env var")
+
+    val overrideTrueConf = new SQLConf
+    overrideTrueConf.setConfString(
+      CometConf.COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT.key,
+      "true")
+    overrideTrueConf.setConfString(
+      CometConf.COMET_OPERATOR_WRITE_FILES_ALLOW_INCOMPAT.key,
+      "true")
+    require(
+      CometConf.isOperatorAllowIncompat("DataWritingCommandExec", overrideTrueConf),
+      "Expected explicit SQLConf=true to remain true for DataWritingCommandExec")
+    require(
+      CometConf.isOperatorAllowIncompat("WriteFilesExec", overrideTrueConf),
+      "Expected explicit SQLConf=true to remain true for WriteFilesExec")
+
+    // Unregistered operators continue to default to false and honor SQLConf.
+    require(
+      !CometConf.isOperatorAllowIncompat("UnregisteredOperatorExec", unsetConf),
+      "Expected unregistered operator to default to false")
+    val unregisteredConf = new SQLConf
+    unregisteredConf.setConfString(
+      CometConf.getOperatorAllowIncompatConfigKey("UnregisteredOperatorExec"),
+      "true")
+    require(
+      CometConf.isOperatorAllowIncompat("UnregisteredOperatorExec", unregisteredConf),
+      "Expected unregistered operator to honor explicit SQLConf=true")
+  }
+}
 
 class CometConfSuite extends AnyFunSuite {
 
@@ -295,5 +362,55 @@ class CometConfSuite extends AnyFunSuite {
     conf.setConfString("spark.comet.logFallbackReasons.enabled", "true")
 
     assert(CometConf.COMET_EXPLAIN_FALLBACK_LOG_ENABLED.get(conf))
+  }
+
+  test("isOperatorAllowIncompat honors env-var defaults and lets SQLConf override them") {
+    val javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath
+    val tmpDir = Files.createDirectories(Paths.get(System.getProperty("java.io.tmpdir")))
+    val argFile = Files.createTempFile(tmpDir, "comet-conf-cp", ".args")
+    val output = Files.createTempFile(tmpDir, "comet-conf-env-probe", ".log").toFile
+    try {
+      // Pass the classpath via a Java @argfile so long classpaths never hit OS command limits.
+      val cp = System.getProperty("java.class.path").replace("\\", "\\\\").replace("\"", "\\\"")
+      Files.write(argFile, s"""-cp "$cp"""".getBytes(StandardCharsets.UTF_8))
+      val cmd = Seq(
+        javaBin,
+        s"@${argFile.toAbsolutePath}",
+        OperatorIncompatEnvProbe.getClass.getName.stripSuffix("$"))
+      val pb = new ProcessBuilder(cmd.asJava).redirectErrorStream(true).redirectOutput(output)
+      pb.environment()
+        .put("SPARK_COMET_OPERATOR_DATAWRITINGCOMMANDEXEC_ALLOWINCOMPATIBLE", "true")
+      pb.environment().put("SPARK_COMET_OPERATOR_WRITEFILESEXEC_ALLOWINCOMPATIBLE", "true")
+      val process = pb.start()
+      val exited = process.waitFor(60, TimeUnit.SECONDS)
+      if (!exited) {
+        process.destroyForcibly().waitFor()
+      }
+      val log = new String(Files.readAllBytes(output.toPath), StandardCharsets.UTF_8)
+      assert(exited, s"Child JVM timed out:\n$log")
+      assert(process.exitValue() == 0, s"Child JVM exited with ${process.exitValue()}:\n$log")
+    } finally {
+      Files.deleteIfExists(argFile)
+      output.delete()
+    }
+  }
+
+  test("isOperatorAllowIncompat handles alternatives and unregistered operators") {
+    val conf = new SQLConf
+    assert(!CometConf.isOperatorAllowIncompat("UnregisteredOperatorExec", conf))
+
+    conf.setConfString(
+      CometConf.getOperatorAllowIncompatConfigKey("UnregisteredOperatorExec"),
+      "true")
+    assert(CometConf.isOperatorAllowIncompat("UnregisteredOperatorExec", conf))
+
+    val altConf = new SQLConf
+    altConf.setConfString(
+      CometConf.COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT.key,
+      "true")
+    assert(CometConf.isOperatorAllowIncompat("WriteFilesExec", altConf))
+
+    altConf.setConfString(CometConf.COMET_OPERATOR_WRITE_FILES_ALLOW_INCOMPAT.key, "false")
+    assert(!CometConf.isOperatorAllowIncompat("WriteFilesExec", altConf))
   }
 }

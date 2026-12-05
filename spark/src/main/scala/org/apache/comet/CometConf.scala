@@ -1668,13 +1668,13 @@ object CometConf extends ShimCometConf {
     .createWithEnvVarOrDefault("ENABLE_COMET_STRICT_TESTING", false)
 
   /**
-   * Deprecated alternatives for `spark.comet.operator.<name>.allowIncompatible`, keyed by
-   * operator name. `CometExecRule` resolves these configs by operator name rather than through
-   * the registered `ConfigEntry`, so `isOperatorAllowIncompat` has to consult the alternatives
-   * itself - otherwise an old key would read `true` from the entry while the planner saw `false`.
+   * Registered `spark.comet.operator.<name>.allowIncompatible` entries, keyed by operator name.
+   * `CometExecRule` resolves operator configs by name rather than referencing each `ConfigEntry`
+   * directly, so `isOperatorAllowIncompat` looks them up here to honor both their env-var
+   * defaults and any deprecated alternative keys.
    */
-  private val operatorIncompatAlternatives =
-    scala.collection.mutable.Map.empty[String, String]
+  private val operatorIncompatConfigs =
+    scala.collection.mutable.Map.empty[String, ConfigEntry[Boolean]]
 
   /** Spark 3.x only: native writes replace the whole `DataWritingCommandExec` there. */
   val COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT: ConfigEntry[Boolean] =
@@ -1723,11 +1723,12 @@ object CometConf extends ShimCometConf {
       .doc(s"Whether to allow incompatibility for operator: $name. " +
         s"False by default. Can be overridden with $envVar env variable")
     alternative.foreach { alt =>
-      operatorIncompatAlternatives.put(name, alt)
       // ConfigBuilder mutates in place, so the result of withAlternative is `builder` itself.
       builder.withAlternative(alt)
     }
-    builder.booleanConf.createWithEnvVarOrDefault(envVar, false)
+    val entry = builder.booleanConf.createWithEnvVarOrDefault(envVar, false)
+    operatorIncompatConfigs.put(name, entry)
+    entry
   }
 
   def isExprEnabled(name: String, conf: SQLConf = SQLConf.get): Boolean = {
@@ -1751,11 +1752,11 @@ object CometConf extends ShimCometConf {
   }
 
   def isOperatorAllowIncompat(name: String, conf: SQLConf = SQLConf.get): Boolean = {
-    val value = CometConfDeprecations.readWithAlternatives(
-      conf,
-      getOperatorAllowIncompatConfigKey(name),
-      operatorIncompatAlternatives.get(name).toSeq)
-    value != null && value.toLowerCase(Locale.ROOT) == "true"
+    operatorIncompatConfigs.get(name) match {
+      case Some(entry) => entry.get(conf)
+      case None =>
+        getBooleanConf(getOperatorAllowIncompatConfigKey(name), defaultValue = false, conf)
+    }
   }
 
   def getOperatorAllowIncompatConfigKey(name: String): String = {

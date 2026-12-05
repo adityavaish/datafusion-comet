@@ -16,10 +16,10 @@
 # under the License.
 
 # Manual workflow that exercises Spark's Parquet WRITER test suites with
-# Comet's experimental native Parquet writer enabled (ENABLE_COMET_WRITE=true,
-# spark.comet.write.parquet.enabled). Self-contained — does not call
-# spark_sql_test_reusable.yml — so it can run on feature branches without
-# touching the standard CI matrix.
+# Comet's experimental native Parquet writer enabled (ENABLE_COMET_WRITE=true
+# plus the operator allowIncompatible env vars for Spark 3.x and 4.0+).
+# Self-contained — does not call spark_sql_test_reusable.yml — so it can run on
+# feature branches without touching the standard CI matrix.
 #
 # Trigger: workflow_dispatch only. Pick a Spark minor version from the
 # selector and click "Run workflow".
@@ -136,6 +136,8 @@ jobs:
           export HEAP_SIZE=3g
           export METASPACE_SIZE=1g
           NOLINT_ON_COMPILE=true ENABLE_COMET=true ENABLE_COMET_ONHEAP=true ENABLE_COMET_WRITE=true \
+            SPARK_COMET_OPERATOR_DATAWRITINGCOMMANDEXEC_ALLOWINCOMPATIBLE=true \
+            SPARK_COMET_OPERATOR_WRITEFILESEXEC_ALLOWINCOMPATIBLE=true \
             build/sbt -Dsbt.log.noformat=true -mem $SBT_MEM \
               'set Global / concurrentRestrictions := Seq(Tags.limit(Tags.ForkedTestGroup, 1))' \
               "sql/testOnly org.apache.spark.sql.execution.datasources.parquet.ParquetIOSuite org.apache.spark.sql.execution.datasources.parquet.ParquetCommitterSuite org.apache.spark.sql.execution.datasources.parquet.ParquetEncodingSuite org.apache.spark.sql.execution.datasources.parquet.ParquetCompressionCodecPrecedenceSuite org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormatV1Suite org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormatV2Suite org.apache.spark.sql.execution.datasources.parquet.ParquetV1QuerySuite org.apache.spark.sql.execution.datasources.parquet.ParquetV2QuerySuite org.apache.spark.sql.execution.datasources.parquet.ParquetV1PartitionDiscoverySuite org.apache.spark.sql.execution.datasources.parquet.ParquetV2PartitionDiscoverySuite org.apache.spark.sql.execution.datasources.parquet.ParquetFieldIdIOSuite org.apache.spark.sql.execution.datasources.parquet.ParquetSchemaSuite org.apache.spark.sql.execution.datasources.FileFormatWriterSuite org.apache.spark.sql.sources.PartitionedWriteSuite"
