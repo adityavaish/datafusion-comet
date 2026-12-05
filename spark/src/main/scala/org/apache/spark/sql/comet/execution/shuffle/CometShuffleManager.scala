@@ -19,8 +19,6 @@
 
 package org.apache.spark.sql.comet.execution.shuffle
 
-import java.util.concurrent.ConcurrentHashMap
-
 import scala.annotation.nowarn
 import scala.jdk.CollectionConverters._
 
@@ -31,7 +29,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.shuffle._
 import org.apache.spark.shuffle.api.ShuffleExecutorComponents
-import org.apache.spark.shuffle.sort.{BypassMergeSortShuffleHandle, SerializedShuffleHandle, SortShuffleManager, SortShuffleWriter}
+import org.apache.spark.shuffle.sort.{SortShuffleManager, SortShuffleWriter}
 import org.apache.spark.sql.comet.{CapturedSQLConf, PlanDataInjector}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.OpenHashSet
@@ -41,23 +39,10 @@ import org.apache.comet.CometConf
 /**
  * A [[ShuffleManager]] that uses Arrow format to shuffle data.
  */
-class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
+class CometShuffleManager(conf: SparkConf) extends SortShuffleManager(conf) {
 
   import CometShuffleManager._
   import SortShuffleManager._
-
-  if (!conf.getBoolean("spark.shuffle.spill", true)) {
-    logWarning(
-      "spark.shuffle.spill was set to false, but this configuration is ignored as of Spark 1.6+." +
-        " Shuffle will continue to spill to disk when necessary.")
-  }
-
-  private val sortShuffleManager = new SortShuffleManager(conf)
-
-  /**
-   * A mapping from shuffle ids to the task ids of mappers producing output for those shuffles.
-   */
-  private[this] val taskIdMapsForShuffle = new ConcurrentHashMap[Int, OpenHashSet[Long]]()
 
   // Lazy initialization to avoid accessing SparkEnv.get during ShuffleManager construction,
   // which can cause hangs when SparkEnv is not fully initialized (e.g., during Hive metastore ops)
@@ -91,29 +76,19 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
     _shuffleExecutorComponents
   }
 
-  override val shuffleBlockResolver: IndexShuffleBlockResolver = {
-    // Supported Spark versions have different constructor signatures, so select the matching
-    // constructor by reflection.
-    classOf[IndexShuffleBlockResolver].getDeclaredConstructors
-      .filter(c => List(2, 3).contains(c.getParameterCount()))
-      .map { c =>
-        c.getParameterCount match {
-          case 2 =>
-            c.newInstance(conf, null).asInstanceOf[IndexShuffleBlockResolver]
-          case 3 =>
-            // Spark 4.1 changed the third parameter type from java.util.Map to
-            // java.util.concurrent.ConcurrentMap. ConcurrentHashMap satisfies both.
-            c.newInstance(conf, null, new ConcurrentHashMap[Int, OpenHashSet[Long]]())
-              .asInstanceOf[IndexShuffleBlockResolver]
-        }
-      }
-      .head
+  private def recordMapTask(shuffleId: Int, mapId: Long): Unit = {
+    val mapTaskIds = shuffleBlockResolver.taskIdMapsForShuffle.computeIfAbsent(
+      shuffleId,
+      _ => new OpenHashSet[Long](16))
+    mapTaskIds.synchronized {
+      mapTaskIds.add(mapId)
+    }
   }
 
   /**
    * (override) Obtains a [[ShuffleHandle]] to pass to tasks.
    */
-  def registerShuffle[K, V, C](
+  override def registerShuffle[K, V, C](
       shuffleId: Int,
       dependency: ShuffleDependency[K, V, C]): ShuffleHandle = {
     dependency match {
@@ -143,25 +118,7 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
         }
       case _ =>
         // It is a Spark shuffle dependency, so we use Spark Sort Shuffle Manager.
-        if (SortShuffleWriter.shouldBypassMergeSort(conf, dependency)) {
-          // If there are fewer than spark.shuffle.sort.bypassMergeThreshold partitions and we don't
-          // need map-side aggregation, then write numPartitions files directly and just concatenate
-          // them at the end. This avoids doing serialization and deserialization twice to merge
-          // together the spilled files, which would happen with the normal code path. The downside
-          // is having multiple files open at a time and thus more memory allocated to buffers.
-          new BypassMergeSortShuffleHandle[K, V](
-            shuffleId,
-            dependency.asInstanceOf[ShuffleDependency[K, V, V]])
-        } else if (SortShuffleManager.canUseSerializedShuffle(dependency)) {
-          // Otherwise, try to buffer map outputs in a serialized form, since this is more
-          // efficient:
-          new SerializedShuffleHandle[K, V](
-            shuffleId,
-            dependency.asInstanceOf[ShuffleDependency[K, V, V]])
-        } else {
-          // Otherwise, buffer map outputs in a deserialized form:
-          new BaseShuffleHandle(shuffleId, dependency)
-        }
+        super.registerShuffle(shuffleId, dependency)
     }
   }
 
@@ -174,31 +131,31 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
       endPartition: Int,
       context: TaskContext,
       metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] = {
-    val baseShuffleHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
-    val (blocksByAddress, canEnableBatchFetch) =
-      if (baseShuffleHandle.dependency.shuffleMergeEnabled) {
-        val res = SparkEnv.get.mapOutputTracker.getPushBasedShuffleMapSizesByExecutorId(
-          handle.shuffleId,
-          startMapIndex,
-          endMapIndex,
-          startPartition,
-          endPartition)
-        (res.iter, res.enableBatchFetch)
-      } else {
-        val address = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
-          handle.shuffleId,
-          startMapIndex,
-          endMapIndex,
-          startPartition,
-          endPartition)
-        (address, true)
-      }
-
     if (handle.isInstanceOf[CometBypassMergeSortShuffleHandle[_, _]] ||
       handle.isInstanceOf[CometSerializedShuffleHandle[_, _]] ||
       handle.isInstanceOf[CometNativeShuffleHandle[_, _]]) {
+      val baseShuffleHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
+      val (blocksByAddress, canEnableBatchFetch) =
+        if (baseShuffleHandle.dependency.shuffleMergeEnabled) {
+          val res = SparkEnv.get.mapOutputTracker.getPushBasedShuffleMapSizesByExecutorId(
+            handle.shuffleId,
+            startMapIndex,
+            endMapIndex,
+            startPartition,
+            endPartition)
+          (res.iter, res.enableBatchFetch)
+        } else {
+          val address = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
+            handle.shuffleId,
+            startMapIndex,
+            endMapIndex,
+            startPartition,
+            endPartition)
+          (address, true)
+        }
+
       new CometBlockStoreShuffleReader(
-        handle.asInstanceOf[BaseShuffleHandle[K, _, C]],
+        baseShuffleHandle,
         blocksByAddress,
         context,
         metrics,
@@ -206,7 +163,7 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
           canEnableBatchFetch && canUseBatchFetch(startPartition, endPartition, context))
     } else {
       // It is a Spark shuffle dependency, so we use Spark Sort Shuffle Reader.
-      sortShuffleManager.getReader(
+      super.getReader(
         handle,
         startMapIndex,
         endMapIndex,
@@ -239,14 +196,9 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
       mapId: Long,
       context: TaskContext,
       metrics: ShuffleWriteMetricsReporter): ShuffleWriter[K, V] = {
-    val mapTaskIds =
-      taskIdMapsForShuffle.computeIfAbsent(handle.shuffleId, _ => new OpenHashSet[Long](16))
-    mapTaskIds.synchronized {
-      mapTaskIds.add(context.taskAttemptId())
-    }
-    val env = SparkEnv.get
     handle match {
       case cometShuffleHandle: CometNativeShuffleHandle[K @unchecked, V @unchecked] =>
+        recordMapTask(handle.shuffleId, mapId)
         val dep = cometShuffleHandle.dependency.asInstanceOf[CometShuffleDependency[_, _, _]]
         new CometNativeShuffleWriter(
           dep.nativeShuffleSpec.get,
@@ -260,6 +212,8 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
           metrics,
           dep.rangePartitionBounds)
       case bypassMergeSortHandle: CometBypassMergeSortShuffleHandle[K @unchecked, V @unchecked] =>
+        recordMapTask(handle.shuffleId, mapId)
+        val env = SparkEnv.get
         val bypassDep =
           bypassMergeSortHandle.dependency.asInstanceOf[CometShuffleDependency[_, _, _]]
         val bypassEncodeMetric = bypassDep.shuffleWriteMetrics.get("encode_time").orNull
@@ -276,6 +230,8 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
             bypassEncodeMetric)
         }
       case unsafeShuffleHandle: CometSerializedShuffleHandle[K @unchecked, V @unchecked] =>
+        recordMapTask(handle.shuffleId, mapId)
+        val env = SparkEnv.get
         val unsafeDep =
           unsafeShuffleHandle.dependency.asInstanceOf[CometShuffleDependency[_, _, _]]
         val unsafeEncodeMetric = unsafeDep.shuffleWriteMetrics.get("encode_time").orNull
@@ -293,24 +249,19 @@ class CometShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
         }
       case _ =>
         // It is a Spark shuffle dependency, so we use Spark Sort Shuffle Writer.
-        sortShuffleManager.getWriter(handle, mapId, context, metrics)
+        super.getWriter(handle, mapId, context, metrics)
     }
   }
 
   /** Remove a shuffle's metadata from the ShuffleManager. */
   override def unregisterShuffle(shuffleId: Int): Boolean = {
-    Option(taskIdMapsForShuffle.remove(shuffleId)).foreach { mapTaskIds =>
-      mapTaskIds.iterator.foreach { mapTaskId =>
-        shuffleBlockResolver.removeDataByMap(shuffleId, mapTaskId)
-      }
-    }
-    PlanDataInjector.releasePreparedShuffle(shuffleId)
-    true
+    try super.unregisterShuffle(shuffleId)
+    finally PlanDataInjector.releasePreparedShuffle(shuffleId)
   }
 
   /** Shut down this ShuffleManager. */
   override def stop(): Unit = {
-    try shuffleBlockResolver.stop()
+    try super.stop()
     finally PlanDataInjector.releaseAll()
   }
 }
