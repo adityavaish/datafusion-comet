@@ -15,10 +15,11 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- The native NULL guard serializes the child twice, so a nondeterministic child would drift
--- between the copies and is dispatched instead.
+-- The native NULL guard is emitted only when legacySizeOfNull is false and the child is nullable;
+-- only that branch serializes the child twice, so a nondeterministic child is dispatched there
+-- and stays native when no guard is emitted.
 
--- ConfigMatrix: spark.sql.legacy.sizeOfNull=true,false
+-- Config: spark.sql.legacy.sizeOfNull=false
 
 statement
 CREATE TABLE test_size_nondet(_1 int, arr array<int>) USING parquet
@@ -31,8 +32,8 @@ query expect_dispatch(size)
 SELECT _1, size(IF(monotonically_increasing_id() % 2 = 0, array(1), CAST(NULL AS ARRAY<INT>))) AS s
 FROM test_size_nondet
 
--- Declined even when non-nullable, rather than relying on the guard matching every row
-query expect_dispatch(size)
+-- A non-nullable child needs no NULL guard and stays native
+query expect_native(size)
 SELECT _1, size(array(monotonically_increasing_id())) AS s
 FROM test_size_nondet
 
@@ -42,5 +43,25 @@ FROM test_size_nondet
 
 -- A column array makes the dispatched kernel copy a ListVector
 query expect_dispatch(size)
+SELECT _1, size(IF(monotonically_increasing_id() % 2 = 0, arr, CAST(NULL AS ARRAY<INT>))) AS s
+FROM test_size_nondet
+
+-- Under legacySizeOfNull=true, native size gives -1 for NULL directly with no guard
+statement
+SET spark.sql.legacy.sizeOfNull=true
+
+query expect_native(size)
+SELECT _1, size(IF(monotonically_increasing_id() % 2 = 0, array(1), CAST(NULL AS ARRAY<INT>))) AS s
+FROM test_size_nondet
+
+query expect_native(size)
+SELECT _1, size(array(monotonically_increasing_id())) AS s
+FROM test_size_nondet
+
+query expect_native(size)
+SELECT _1, size(IF(_1 % 2 = 0, array(1), CAST(NULL AS ARRAY<INT>))) AS s
+FROM test_size_nondet
+
+query expect_native(size)
 SELECT _1, size(IF(monotonically_increasing_id() % 2 = 0, arr, CAST(NULL AS ARRAY<INT>))) AS s
 FROM test_size_nondet

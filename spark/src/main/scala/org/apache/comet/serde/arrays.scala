@@ -1297,14 +1297,19 @@ object CometSize extends CometExpressionSerde[Size] with GatedCodegenDispatchFal
   override def getUnsupportedReasons(): Seq[String] =
     Seq(NullGuardSupport.nondeterministicReason)
 
+  private def needsNullGuard(expr: Size): Boolean =
+    !expr.legacySizeOfNull && expr.child.nullable
+
   override def getSupportLevel(expr: Size): SupportLevel = {
-    NullGuardSupport.nondeterministicChild(Seq(expr.child)).getOrElse {
-      expr.child.dataType match {
-        case _: ArrayType => Compatible()
-        case _: MapType => Compatible()
-        case other =>
-          Unsupported(Some(s"Unsupported child data type: $other"))
-      }
+    expr.child.dataType match {
+      case _: ArrayType | _: MapType =>
+        if (needsNullGuard(expr)) {
+          NullGuardSupport.nondeterministicChild(Seq(expr.child)).getOrElse(Compatible())
+        } else {
+          Compatible()
+        }
+      case other =>
+        Unsupported(Some(s"Unsupported child data type: $other"))
     }
   }
 
@@ -1317,7 +1322,7 @@ object CometSize extends CometExpressionSerde[Size] with GatedCodegenDispatchFal
     // Native size gives -1 for NULL, the legacy answer, so the NULL guard is needed only when
     // a NULL child must give NULL. The guard serializes the child twice, which would run an
     // expensive child such as a Scala UDF twice per row.
-    if (expr.legacySizeOfNull || !expr.child.nullable) {
+    if (!needsNullGuard(expr)) {
       return scalarFunctionExprToProto("size", arrayExprProto)
     }
 

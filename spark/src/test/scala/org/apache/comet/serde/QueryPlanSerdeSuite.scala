@@ -23,7 +23,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayContains, ArrayPosition, AttributeReference, AttributeSeq, BindReferences, Cast, CreateNamedStruct, Divide, ElementAt, EqualTo, EvalMode, Expression, GetStructField, If, In, Length, Literal, MakeDate, Not, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayContains, ArrayPosition, AttributeReference, AttributeSeq, BindReferences, Cast, CreateArray, CreateNamedStruct, Divide, ElementAt, EqualTo, EvalMode, Expression, GetStructField, If, In, Length, Literal, MakeDate, MonotonicallyIncreasingID, Not, Rand, Remainder, Size, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.comet.DecimalPrecision
 import org.apache.spark.sql.comet.util.Utils.equalsIgnoreCompatibleNullability
@@ -358,6 +358,79 @@ class QueryPlanSerdeSuite extends AnyFunSuite {
           assert(canSkipEvaluation(Seq(promoted)))
         }
       }
+    }
+  }
+
+  test("CometSize declines nondeterministic children only when emitting a NULL guard") {
+    val nonNullableArray =
+      AttributeReference("arr_nn", ArrayType(IntegerType), nullable = false)()
+    val nullableArray = AttributeReference("arr", ArrayType(IntegerType), nullable = true)()
+    val nonNullableMap =
+      AttributeReference("map_nn", MapType(StringType, IntegerType), nullable = false)()
+    val nullableMap =
+      AttributeReference("map", MapType(StringType, IntegerType), nullable = true)()
+    val inputs = Seq(nonNullableArray, nullableArray, nonNullableMap, nullableMap)
+
+    val nondetCond = EqualTo(Remainder(MonotonicallyIncreasingID(), Literal(2L)), Literal(0L))
+    val nonNullableNondetArray = CreateArray(Seq(Rand(Literal(0L)), Literal(1.0)))
+    val nullableNondetArray =
+      If(nondetCond, CreateArray(Seq(Literal(1))), Literal.create(null, ArrayType(IntegerType)))
+    val nonNullableNondetMap = If(nondetCond, nonNullableMap, nonNullableMap)
+    val nullableNondetMap =
+      If(nondetCond, nonNullableMap, Literal.create(null, MapType(StringType, IntegerType)))
+
+    assert(!nonNullableNondetArray.nullable && !nonNullableNondetArray.deterministic)
+    assert(nullableNondetArray.nullable && !nullableNondetArray.deterministic)
+    assert(!nonNullableNondetMap.nullable && !nonNullableNondetMap.deterministic)
+    assert(nullableNondetMap.nullable && !nullableNondetMap.deterministic)
+
+    def assertPlainSizeProto(expr: Size): Unit = {
+      val proto = CometSize.convert(expr, inputs, binding = false)
+      assert(proto.isDefined)
+      assert(proto.get.hasScalarFunc)
+      assert(proto.get.getScalarFunc.getFunc == "size")
+      assert(!proto.get.hasCaseWhen)
+    }
+
+    def assertGuardedSizeProto(expr: Size): Unit = {
+      val proto = CometSize.convert(expr, inputs, binding = false)
+      assert(proto.isDefined)
+      assert(proto.get.hasCaseWhen)
+      assert(!proto.get.hasScalarFunc)
+    }
+
+    for ((nonNullableNondet, nullableNondet, nullableDet) <- Seq(
+        (nonNullableNondetArray, nullableNondetArray, nullableArray),
+        (nonNullableNondetMap, nullableNondetMap, nullableMap))) {
+      // Non-nullable nondeterministic child emits no NULL guard even with legacySizeOfNull=false.
+      val nonNullableExpr = Size(nonNullableNondet, legacySizeOfNull = false)
+      assert(CometSize.getSupportLevel(nonNullableExpr) == Compatible())
+      assertPlainSizeProto(nonNullableExpr)
+
+      // Nullable nondeterministic child emits no NULL guard with legacySizeOfNull=true.
+      val legacyExpr = Size(nullableNondet, legacySizeOfNull = true)
+      assert(CometSize.getSupportLevel(legacyExpr) == Compatible())
+      assertPlainSizeProto(legacyExpr)
+
+      // Nullable nondeterministic child with legacySizeOfNull=false needs the guard and is declined.
+      val guardedNondetExpr = Size(nullableNondet, legacySizeOfNull = false)
+      assert(
+        CometSize.getSupportLevel(guardedNondetExpr) ==
+          Unsupported(Some(NullGuardSupport.nondeterministicReason)))
+
+      // Deterministic nullable child with legacySizeOfNull=false stays native with a CaseWhen guard.
+      val guardedDetExpr = Size(nullableDet, legacySizeOfNull = false)
+      assert(CometSize.getSupportLevel(guardedDetExpr) == Compatible())
+      assertGuardedSizeProto(guardedDetExpr)
+    }
+
+    // Unsupported child data types still return Unsupported regardless of guard or determinism.
+    val unsupportedDet = AttributeReference("s", StringType, nullable = true)()
+    val unsupportedNondet = If(nondetCond, Literal("a"), Literal.create(null, StringType))
+    for (child <- Seq(unsupportedDet, unsupportedNondet); legacy <- Seq(false, true)) {
+      assert(
+        CometSize.getSupportLevel(Size(child, legacySizeOfNull = legacy)) ==
+          Unsupported(Some("Unsupported child data type: StringType")))
     }
   }
 }
