@@ -1532,24 +1532,49 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
     def floating: Boolean = expr.dataType == FloatType || expr.dataType == DoubleType
     val nodeCannotFail = expr match {
       case _: Attribute | _: BoundReference | _: Literal => true
-      case _: GetStructField => true
-      case _: BinaryComparison | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull => true
+      case _: KnownNotNull | _: KnownNullable => true
+      case _: GetStructField | _: CreateNamedStruct | _: GetArrayStructFields => true
+      case _: BinaryComparison | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull |
+          _: AtLeastNNonNulls =>
+        true
       case _: In | _: InSet | _: Greatest | _: Least => true
       case _: If | _: CaseWhen | _: Coalesce | _: IsNaN | _: NaNvl => true
       case _: KnownFloatingPointNormalized | _: NormalizeNaNAndZero => true
+      case s: Size =>
+        s.child.dataType.isInstanceOf[ArrayType] || s.child.dataType.isInstanceOf[MapType]
+      case _: ArrayContains | _: ArrayPosition | _: ArraysOverlap | _: ArrayMin | _: ArrayMax |
+          _: ArrayRemove | _: SortArray | _: CreateArray | _: ArrayJoin =>
+        true
+      case _: MapKeys | _: MapValues | _: MapEntries | _: GetMapValue => true
       case _: Substring | _: Upper | _: Lower | _: Length | _: OctetLength | _: BitLength => true
+      case _: StartsWith | _: EndsWith | _: Contains | _: Ascii | _: StringInstr |
+          _: StringLocate | _: SubstringIndex | _: StringTranslate | _: FindInSet | _: SoundEx |
+          _: Empty2Null =>
+        true
       case _: StringTrim | _: StringTrimLeft | _: StringTrimRight => true
       case _: StringReplace | _: InitCap => true
       // These fail only when the result would exceed 2GB, more than a row can hold
       case _: ConcatWs => true
-      case c: Concat => c.children.nonEmpty && c.dataType == StringType
-      case _: Reverse => expr.dataType == StringType
+      case c: Concat => c.children.nonEmpty && c.dataType.isInstanceOf[StringType]
+      case _: Reverse =>
+        expr.dataType.isInstanceOf[StringType] || expr.dataType.isInstanceOf[ArrayType]
+      case _: BitwiseAnd | _: BitwiseOr | _: BitwiseXor | _: BitwiseNot | _: BitwiseCount |
+          _: ShiftLeft | _: ShiftRight | _: ShiftRightUnsigned =>
+        true
       case _: Year | _: Quarter | _: Month | _: DayOfMonth | _: DayOfWeek | _: WeekDay |
-          _: DayOfYear | _: Hour | _: Minute | _: Second =>
+          _: DayOfYear | _: WeekOfYear | _: Hour | _: Minute | _: Second =>
+        true
+      case _: DateDiff | _: DateAdd | _: DateSub | _: UnixDate | _: DateFromUnixDate |
+          _: UnixMicros | _: UnixMillis | _: UnixSeconds =>
         true
       case _: Murmur3Hash | _: XxHash64 | _: Md5 | _: Sha1 | _: Sha2 | _: Crc32 => true
       // Invalid input gives NaN or NULL, and a floating-point floor or ceil saturates to a long
-      case _: Floor | _: Ceil | _: Sqrt | _: Exp | _: Log | _: Signum => true
+      case _: Floor | _: Ceil | _: Sqrt | _: Exp | _: Expm1 | _: Log | _: Log1p | _: Log2 |
+          _: Log10 | _: Logarithm | _: Signum | _: Cbrt | _: Rint | _: Hypot | _: Pi | _: Sin |
+          _: Cos | _: Tan | _: Asin | _: Acos | _: Atan | _: Atan2 | _: Sinh | _: Cosh | _: Tanh |
+          _: Asinh | _: Acosh | _: Atanh | _: Csc | _: Sec | _: Cot | _: ToDegrees |
+          _: ToRadians | _: Bin | _: Factorial =>
+        true
       // Rounding an integer fails on overflow in ANSI mode; a decimal is never treated as safe
       case r: Round => roundCannotFail(r.dataType, r.ansiEnabled)
       case r: BRound => roundCannotFail(r.dataType, r.ansiEnabled)

@@ -23,7 +23,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayContains, ArrayPosition, AttributeReference, AttributeSeq, BindReferences, Cast, CreateNamedStruct, Divide, ElementAt, EqualTo, EvalMode, Expression, GetStructField, If, In, Length, Literal, MakeDate, Not, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.comet.DecimalPrecision
 import org.apache.spark.sql.comet.util.Utils.equalsIgnoreCompatibleNullability
@@ -32,7 +32,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus}
-import org.apache.comet.serde.QueryPlanSerde.{canShortCircuitNulls, canSkipEvaluation, skipsSharedSubexpression, supportedDataType, withSharedSubexpressions}
+import org.apache.comet.serde.QueryPlanSerde.{cannotFail, canShortCircuitNulls, canSkipEvaluation, laterSortKeyThatCanFail, skipsSharedSubexpression, supportedDataType, withSharedSubexpressions}
 
 class QueryPlanSerdeSuite extends AnyFunSuite {
 
@@ -357,6 +357,197 @@ class QueryPlanSerdeSuite extends AnyFunSuite {
           assert(canSkipEvaluation(Seq(cast)))
           assert(canSkipEvaluation(Seq(promoted)))
         }
+      }
+    }
+  }
+
+  test("cannotFail accepts infallible expressions and rejects fallible ones") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val l = AttributeReference("l", LongType)()
+    val d = AttributeReference("d", DoubleType)()
+    val s = AttributeReference("s", StringType)()
+    val dt = AttributeReference("dt", DateType)()
+    val dt2 = AttributeReference("dt2", DateType)()
+    val ts = AttributeReference("ts", TimestampType)()
+    val arr = AttributeReference("arr", ArrayType(IntegerType))()
+    val strArr = AttributeReference("sarr", ArrayType(StringType))()
+    val arrOfArr = AttributeReference("aa", ArrayType(ArrayType(IntegerType)))()
+    val structField = StructField("f", IntegerType)
+    val arrOfStruct =
+      AttributeReference("as", ArrayType(StructType(Seq(structField))))()
+    val map = AttributeReference("m", MapType(StringType, IntegerType))()
+
+    val safeExprs: Seq[Expression] = Seq(
+      KnownNotNull(b),
+      KnownNullable(b),
+      AtLeastNNonNulls(1, Seq(a, b, d)),
+      CreateNamedStruct(Seq(Literal("x"), a, Literal("y"), s)),
+      GetArrayStructFields(arrOfStruct, structField, 0, 1, containsNull = true),
+      Size(arr, legacySizeOfNull = true),
+      Size(arr, legacySizeOfNull = false),
+      Size(map, legacySizeOfNull = false),
+      ArrayContains(arr, b),
+      ArrayPosition(arr, b),
+      ArraysOverlap(arr, arr),
+      ArrayMin(arr),
+      ArrayMax(arr),
+      ArrayRemove(arr, b),
+      SortArray(arr, Literal(true)),
+      CreateArray(Seq(a, b)),
+      ArrayJoin(strArr, Literal(","), None),
+      ArrayJoin(strArr, Literal(","), Some(Literal("null"))),
+      Reverse(arr),
+      MapKeys(map),
+      MapValues(map),
+      MapEntries(map),
+      GetMapValue(map, s),
+      StartsWith(s, Literal("a")),
+      EndsWith(s, Literal("z")),
+      Contains(s, Literal("m")),
+      Ascii(s),
+      StringInstr(s, Literal("a")),
+      StringLocate(Literal("a"), s, Literal(1)),
+      SubstringIndex(s, Literal(","), Literal(1)),
+      StringTranslate(s, Literal("ab"), Literal("cd")),
+      FindInSet(s, Literal("a,b")),
+      SoundEx(s),
+      Empty2Null(s),
+      BitwiseAnd(a, b),
+      BitwiseOr(a, b),
+      BitwiseXor(a, b),
+      BitwiseNot(a),
+      BitwiseCount(a),
+      ShiftLeft(a, b),
+      ShiftRight(a, b),
+      ShiftRightUnsigned(a, b),
+      DateDiff(dt, dt2),
+      DateAdd(dt, b),
+      DateSub(dt, b),
+      WeekOfYear(dt),
+      UnixDate(dt),
+      DateFromUnixDate(b),
+      UnixMicros(ts),
+      UnixMillis(ts),
+      UnixSeconds(ts),
+      Acos(d),
+      Acosh(d),
+      Asin(d),
+      Asinh(d),
+      Atan(d),
+      Atanh(d),
+      Atan2(d, d),
+      Cbrt(d),
+      Cos(d),
+      Cosh(d),
+      Csc(d),
+      Cot(d),
+      Expm1(d),
+      Log1p(d),
+      Log2(d),
+      Log10(d),
+      Logarithm(Literal(2.0d), d),
+      Pi(),
+      Rint(d),
+      Sec(d),
+      Sin(d),
+      Sinh(d),
+      Tan(d),
+      Tanh(d),
+      ToDegrees(d),
+      ToRadians(d),
+      Hypot(d, d),
+      Bin(l),
+      Factorial(b))
+
+    safeExprs.foreach { e =>
+      assert(cannotFail(e), s"expected cannotFail to accept $e")
+    }
+
+    val ansiAdd = Add(b, Literal(1), EvalMode.ANSI)
+    val fallibleExprs: Seq[Expression] = Seq(
+      ansiAdd,
+      ElementAt(arr, Literal(0), None, failOnError = false),
+      ElementAt(arr, Literal(1), None, failOnError = true),
+      GetArrayItem(arr, Literal(0), failOnError = true),
+      Slice(arr, b, Literal(1)),
+      new ArrayInsert(arr, b, Literal(0)),
+      ArrayRepeat(b, b),
+      ArrayDistinct(arr),
+      ArrayUnion(arr, arr),
+      Flatten(arrOfArr),
+      Concat(Seq(arr, arr)),
+      Size(b, legacySizeOfNull = false),
+      BitwiseGet(b, b),
+      LastDay(dt),
+      AddMonths(dt, b),
+      NextDay(dt, s, failOnError = true),
+      TruncDate(dt, s),
+      TruncTimestamp(s, ts),
+      Pow(d, d),
+      Chr(l),
+      StringLPad(s, b, s),
+      StringRPad(s, b, s),
+      StringRepeat(s, b),
+      Like(s, s, '\\'),
+      // Safe parents wrapping a fallible child must still be rejected
+      Size(CreateArray(Seq(ansiAdd)), legacySizeOfNull = false),
+      ArrayContains(arr, ansiAdd),
+      DateDiff(dt, LastDay(dt)),
+      BitwiseAnd(a, ansiAdd),
+      StartsWith(s, Chr(l)))
+
+    fallibleExprs.foreach { e =>
+      assert(!cannotFail(e), s"expected cannotFail to reject $e")
+    }
+  }
+
+  test("laterSortKeyThatCanFail under ANSI accepts safe later keys and rejects fallible ones") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val d = AttributeReference("d", DoubleType)()
+    val s = AttributeReference("s", StringType)()
+    val dt = AttributeReference("dt", DateType)()
+    val dt2 = AttributeReference("dt2", DateType)()
+    val arr = AttributeReference("arr", ArrayType(IntegerType))()
+    val first = SortOrder(a, Ascending)
+    val ansiAdd = Add(b, Literal(1), EvalMode.ANSI)
+
+    val conf = new SQLConf
+    conf.setConf(SQLConf.ANSI_ENABLED, true)
+    SQLConf.withExistingConf(conf) {
+      val safeLaterKeys = Seq(
+        Size(arr, legacySizeOfNull = false),
+        ArrayContains(arr, Literal(1)),
+        DateDiff(dt, dt2),
+        StartsWith(s, Literal("x")),
+        BitwiseAnd(b, Literal(1)),
+        WeekOfYear(dt),
+        Sin(d))
+      safeLaterKeys.foreach { key =>
+        assert(
+          laterSortKeyThatCanFail(Seq(first, SortOrder(key, Ascending))).isEmpty,
+          s"expected laterSortKeyThatCanFail to accept $key under ANSI")
+      }
+
+      // First sort key is always evaluated by Spark and does not trigger fallback
+      assert(
+        laterSortKeyThatCanFail(
+          Seq(SortOrder(ansiAdd, Ascending), SortOrder(Size(arr), Ascending))).isEmpty)
+
+      val fallibleLaterKeys = Seq(
+        ansiAdd,
+        Size(CreateArray(Seq(ansiAdd)), legacySizeOfNull = false),
+        ElementAt(arr, Literal(0), None, failOnError = false),
+        Slice(arr, b, Literal(1)),
+        ArrayRepeat(b, b),
+        LastDay(dt),
+        Pow(d, d))
+      fallibleLaterKeys.foreach { key =>
+        val order = SortOrder(key, Ascending)
+        assert(
+          laterSortKeyThatCanFail(Seq(first, order)).contains(order),
+          s"expected laterSortKeyThatCanFail to flag $key under ANSI")
       }
     }
   }
