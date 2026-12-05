@@ -35,7 +35,6 @@ if __name__ == "__main__":
     ignore_list = [
         "org.apache.comet.parquet.ParquetReadSuite", # abstract
         "org.apache.comet.parquet.ParquetReadFromS3Suite", # manual test suite
-        "org.apache.comet.parquet.ParquetWriteWithMagicCommitterSuite", # manual test suite
         "org.apache.comet.csv.CsvReadFromS3Suite", # manual test suite
         "org.apache.comet.parquet.ParquetReadFromFakeHadoopFsSuite", # manual test suite (loads libhdfs, see #5023)
         "org.apache.comet.IcebergReadFromS3Suite", # manual test suite
@@ -47,6 +46,12 @@ if __name__ == "__main__":
         "org.apache.spark.sql.comet.ParquetDatetimeRebaseSuite", # abstract
         "org.apache.comet.exec.CometColumnarShuffleSuite" # abstract
     ]
+
+    # suites that run in pr_build_linux.yml only (e.g. Docker-backed MinIO suites,
+    # since hosted macOS runners have no Docker)
+    linux_only_suites = {
+        "org.apache.comet.parquet.ParquetWriteWithMagicCommitterSuite",
+    }
 
     for workflow_filename in [".github/workflows/pr_build_linux.yml", ".github/workflows/pr_build_macos.yml"]:
         workflow = open(workflow_filename, encoding="utf-8").read()
@@ -62,6 +67,8 @@ if __name__ == "__main__":
                 if "Shim" in class_name:
                     continue
                 if class_name in ignore_list:
+                    continue
+                if workflow_filename.endswith("pr_build_macos.yml") and class_name in linux_only_suites:
                     continue
                 if class_name not in workflow:
                     print(f"Suite not found in workflow {workflow_filename}: {class_name}")

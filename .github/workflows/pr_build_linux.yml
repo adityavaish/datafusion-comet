@@ -707,6 +707,87 @@ jobs:
           upload-test-reports: true
           skip-native-build: true
 
+  # Runs the MinIO-backed S3 magic committer suite on a plain ubuntu-24.04 runner
+  # where Docker is available for Testcontainers (the container jobs above have no
+  # Docker socket). Spark 3.5 and 4.1 cover both native writers (CometNativeWriteExec
+  # and CometWriteFilesExec) and both Hadoop lines (3.3.4 and 3.4). Runs on its own
+  # because the suite turns fs.s3a.committer.magic.enabled on for its session while
+  # the shared test configuration turns it off for every other suite.
+  linux-test-s3-magic-committer:
+    needs: build-native
+    name: S3 Magic Committer (${{ matrix.profile.name }})
+    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - name: "Spark 3.5, JDK 17, Scala 2.12"
+            spark: "3.5"
+            java_version: "17"
+            maven_opts: "-Pspark-3.5 -Pscala-2.12"
+          - name: "Spark 4.1, JDK 17"
+            spark: "4.1"
+            java_version: "17"
+            maven_opts: "-Pspark-4.1"
+    env:
+      JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+      AWS_REGION: us-east-1
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install JDK ${{ matrix.profile.java_version }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: ${{ matrix.profile.java_version }}
+
+      - name: Bootstrap Maven
+        uses: ./.github/actions/maven-bootstrap
+
+      - name: Download native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-linux
+          # Download to release/ since Maven's -Prelease expects libcomet.so there
+          path: native/target/release/
+
+      # No Maven cache restore/save: main's shared java-maven cache uses a two-path
+      # container key including /root/.m2/repository, and this job does not run on push
+      # to main, so a separate prefix would never warm and would compete for cache budget.
+      - name: Compile test classes
+        run: |
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease test-compile ${{ matrix.profile.maven_opts }}
+
+      - name: Run ParquetWriteWithMagicCommitterSuite
+        run: |
+          docker info > /dev/null
+          MAVEN_OPTS="-Xmx4G -Xms2G -XX:+UnlockDiagnosticVMOptions -XX:+ShowMessageBoxOnError -XX:+HeapDumpOnOutOfMemoryError -XX:ErrorFile=./hs_err_pid%p.log" \
+            SPARK_HOME="$GITHUB_WORKSPACE" ./mvnw -B -Prelease test \
+            ${{ matrix.profile.maven_opts }} \
+            -Dtest=none \
+            -Dsuites=org.apache.comet.parquet.ParquetWriteWithMagicCommitterSuite \
+            -DfailIfNoTests=false
+
+      - name: Upload crash logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-logs-s3-magic-committer-${{ matrix.profile.spark }}-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: "**/hs_err_pid*.log"
+          if-no-files-found: ignore
+
+      - name: Upload unit-tests.log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-tests-s3-magic-committer-${{ matrix.profile.spark }}-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: "**/target/unit-tests.log"
+          if-no-files-found: ignore
+
   # TPC-H correctness test - verifies benchmark queries produce correct results.
   # Runs in cache-refresh-only mode for its two cache entries: the SF=1 dataset,
   # which is expensive to regenerate, and main's shared `java-maven` entry. Only

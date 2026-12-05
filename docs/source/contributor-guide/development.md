@@ -752,7 +752,9 @@ If any suite is missing, this check will fail and block the PR.
 A small number of suites are deliberately **not** run in CI, because they need infrastructure CI
 does not have or because running them there is not worth the cost. These are listed in the
 `ignore_list` in `dev/ci/check-suites.py`, and each one documents in its own scaladoc why it is
-excluded and how to run it. Run a manual suite with:
+excluded and how to run it. Suites that run on Linux CI only (such as Docker-backed MinIO suites,
+which hosted macOS runners cannot run) are listed in `linux_only_suites` in the same file so
+`pr_build_linux.yml` is still checked for them. Run a manual suite with:
 
 ```sh
 ./mvnw test -Dtest=none -Dsuites="org.apache.comet.parquet.ParquetReadFromFakeHadoopFsSuite"

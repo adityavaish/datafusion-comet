@@ -43,10 +43,11 @@ import software.amazon.awssdk.services.s3.model.{AbortMultipartUploadRequest, Li
 /**
  * Native Parquet writes to S3 that S3A's magic committer commits, against MinIO.
  *
- * A manual suite like the other MinIO suites, since it needs Docker. Every session here gets the
- * magic committer the way Spark configures it when spark-hadoop-cloud is on the classpath: by
- * default on Spark 4.1+ (SPARK-47618), and for a bucket that asks for it on earlier versions. The
- * shared test configuration turns that off for every other suite.
+ * Runs in Linux CI on a plain ubuntu-24.04 runner where Docker is available for MinIO (skipped on
+ * macOS). Every session here gets the magic committer the way Spark configures it when
+ * spark-hadoop-cloud is on the classpath: by default on Spark 4.1+ (SPARK-47618), and for a
+ * bucket that asks for it on earlier versions. The shared test configuration turns that off for
+ * every other suite.
  */
 class ParquetWriteWithMagicCommitterSuite
     extends CometParquetWriterTestBase
