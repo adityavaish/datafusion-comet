@@ -215,6 +215,11 @@ jobs:
           # size win, and a shorter upload is a smaller window for the flake.
           compression-level: 0
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   spark-sql-test:
     needs: build
     strategy:
@@ -345,6 +350,11 @@ jobs:
         with:
           name: fallback-log-spark-sql-${{ matrix.module.name }}-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
           path: "**/fallback.log"
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   merge-fallback-logs:
     if: ${{ inputs.collect-fallback-logs }}

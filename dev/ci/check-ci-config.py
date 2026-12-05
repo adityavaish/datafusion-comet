@@ -154,6 +154,9 @@ ROUTING_CASES = [
     # reaches every job that runs ./mvnw, the Delta gate and PyArrow suite
     # included.
     ([".github/actions/maven-bootstrap/action.yaml"], MVN_JOBS),
+    # The merge-queue cancel action runs on failure in every queue-tier reusable
+    # workflow (including the shared Spark SQL and Iceberg workflows).
+    ([".github/actions/cancel-merge-group/action.yaml"], MVN_JOBS | {"benchmark"}),
     # Spot checks that the additions above did not widen unrelated routes.
     (["docs/source/user-guide/overview.md"], {"docs"}),
     (["native/core/benches/parquet_read.rs"], {"benchmark"}),

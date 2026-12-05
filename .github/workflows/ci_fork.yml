@@ -105,7 +105,7 @@ jobs:
     # this ceiling for every job when the run starts, including the ones this
     # event skips.
     permissions:
-      actions: read
+      actions: write
       contents: write
       issues: write
     uses: ./.github/workflows/ci.yml

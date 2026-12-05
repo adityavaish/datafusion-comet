@@ -673,6 +673,16 @@ evicted.
 A flaky test in the queue tier blocks everyone's merges, not just one PR. That
 raises the bar on flakiness relative to when these suites only ran post-merge.
 
+Queue runs fail fast across jobs: every job in the queue-tier reusable workflows
+ends with a `failure() && github.event_name == 'merge_group'` step calling
+`.github/actions/cancel-merge-group`, which requests cancellation of the current
+workflow run via `actions/github-script` (with `actions: write` granted on the
+queue-tier caller jobs in `ci.yml`). Because one failing job already removes the
+entry from the queue, cancelling immediately returns the remaining runners to
+the pool and lets `required_checks` (which treats `cancelled` as a failure)
+report red without waiting for the rest of the pipeline. Pull request runs are
+unaffected so authors still see every failure in one run.
+
 ## Branch protection
 
 `main` is protected by two things that GitHub evaluates together, applying the

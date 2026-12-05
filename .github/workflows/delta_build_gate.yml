@@ -38,6 +38,7 @@ on:
   workflow_call:
 
 permissions:
+  actions: write
   contents: read
 
 env:
@@ -68,3 +69,8 @@ jobs:
       - name: Run dev/verify-contrib-delta-gate.sh
         run: |
           dev/verify-contrib-delta-gate.sh
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group

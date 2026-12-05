@@ -1,0 +1,46 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: "Cancel merge queue run on failure"
+description: >-
+  Cancel the current workflow run on the first failing job in a merge_group
+  run, so the entry is dequeued immediately instead of waiting for every
+  sibling job to finish. Callers must grant `actions: write` and gate the step
+  on `if: failure() && github.event_name == 'merge_group'`.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cancel workflow run
+      if: ${{ github.event_name == 'merge_group' }}
+      uses: actions/github-script@v9
+      continue-on-error: true
+      with:
+        script: |
+          const { owner, repo } = context.repo;
+          try {
+            await github.rest.actions.cancelWorkflowRun({
+              owner,
+              repo,
+              run_id: context.runId,
+            });
+            core.info(`Requested cancellation of merge_group run ${context.runId}`);
+          } catch (error) {
+            // 409: another failing job already cancelled the run, or it finished.
+            if (error.status !== 409) throw error;
+            core.info(`Run ${context.runId} is already cancelled or completed`);
+          }

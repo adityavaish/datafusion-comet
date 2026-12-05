@@ -117,9 +117,10 @@ on:
 
 # Least-privilege default for the whole pipeline: every job here builds and tests,
 # and nothing needs to write back to the repository. Jobs that call reusable
-# workflows inherit this, and a callee can only narrow it further -- so the one
-# job that does need to write (docs, which pushes the built site to asf-site)
-# raises it to `contents: write` on itself.
+# workflows inherit this, and a callee can only narrow it further -- so jobs
+# that need write access raise it on themselves (`docs` needs `contents: write`
+# to push the built site to asf-site, and queue-tier callers need `actions: write`
+# so a failing job in `merge_group` can cancel the run).
 permissions:
   contents: read
 
@@ -438,6 +439,10 @@ jobs:
     # the caches alone. A `labeled` run and the nightly set only
     # the third, and then run just the profiles the PR and queue tiers skip.
     if: needs.changes.outputs.build_linux == 'true' || needs.changes.outputs.build_linux_all_profiles == 'true'
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/pr_build_linux.yml
     with:
       cache-refresh-only: ${{ needs.changes.outputs.build_linux_full != 'true' && needs.changes.outputs.build_linux_all_profiles != 'true' }}
@@ -455,6 +460,10 @@ jobs:
     # matrix as well. Only push to main sets the first without the second, and
     # there the workflow just keeps main's macOS cargo cache warm.
     if: needs.changes.outputs.build_macos == 'true'
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/pr_build_macos.yml
     with:
       cache-refresh-only: ${{ needs.changes.outputs.build_macos_full != 'true' }}
@@ -464,6 +473,10 @@ jobs:
     needs: changes
     # Queue-only by default; PRs need the `run-benchmark-check` label.
     if: needs.changes.outputs.benchmark == 'true'
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/pr_benchmark_check.yml
 
   delta_build_gate:
@@ -471,8 +484,9 @@ jobs:
     needs: changes
     # Queue-only by default; PRs need the `run-delta-build-gate` label.
     if: needs.changes.outputs.delta_gate == 'true'
-    # The called workflow needs only a checkout.
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
     permissions:
+      actions: write
       contents: read
     uses: ./.github/workflows/delta_build_gate.yml
 
@@ -481,8 +495,9 @@ jobs:
     needs: changes
     # Queue-only by default; PRs need the `run-pyarrow-udf-tests` label.
     if: needs.changes.outputs.pyarrow_udf == 'true'
-    # The called workflow needs only a checkout.
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
     permissions:
+      actions: write
       contents: read
     uses: ./.github/workflows/pyarrow_udf_test.yml
 
@@ -569,6 +584,10 @@ jobs:
     # sql_hive shards and is queue-only. On a pull request
     # `run-spark-4.1-hive-tests` sets the second.
     if: needs.changes.outputs.spark_4_1 == 'true' || needs.changes.outputs.spark_4_1_hive == 'true'
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
       spark-short: '4.1'
@@ -627,6 +646,10 @@ jobs:
     # version the PR and queue tiers run while 1.9/1.10 run nightly (or
     # earlier on a PR with the `run-iceberg-tests` label).
     if: needs.changes.outputs.iceberg_1_11 == 'true'
+    # `actions: write` lets a failing job cancel the run in `merge_group`.
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
       iceberg-short: '1.11'

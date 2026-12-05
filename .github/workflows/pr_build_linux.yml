@@ -108,6 +108,11 @@ jobs:
           rustup component add rustfmt
           cd native && cargo fmt --all -- --check
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   # Fast syntactic-only scalafix check. Parses sources without compiling, so it
   # surfaces version-independent style issues (e.g. RedundantSyntax) in seconds,
   # long before the lint-java matrix finishes its ~3.5 min build. The full rule
@@ -152,6 +157,11 @@ jobs:
             --config .scalafix-syntactic.conf \
             --exclude '**/target/**' \
             spark
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   lint-java:
     needs: lint
@@ -245,6 +255,11 @@ jobs:
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}-lint
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   # Compiles main and test sources with -Pstrict-warnings, which promotes scalac warnings to
   # errors, so a change that reintroduces a cleared warning (an Int widened into a Long metric,
   # a discarded builder result) fails here rather than accumulating. It also compiles the Delta
@@ -295,6 +310,11 @@ jobs:
             ~/.m2/repository
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}-strict-warnings
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   celeborn-reflection-compatibility:
     needs: lint
@@ -354,6 +374,11 @@ jobs:
             ~/.m2/repository
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}-celeborn-${{ matrix.celeborn_version }}
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   # Build native library once and share with all test jobs. Also the owner of
   # main's `cargo-ci` cache entry, which is why it runs in cache-refresh-only
@@ -421,6 +446,11 @@ jobs:
             native/target
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   # Run Rust tests (runs in parallel with build-native, uses debug builds).
   #
   # Deliberately uncached. A debug native/target is 4-5 GB, the largest entry
@@ -448,6 +478,11 @@ jobs:
 
       - name: Rust test steps
         uses: ./.github/actions/rust-test
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   linux-test:
     # `lint` is already upstream via build-native; it is listed here so this
@@ -707,6 +742,11 @@ jobs:
           upload-test-reports: true
           skip-native-build: true
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   # TPC-H correctness test - verifies benchmark queries produce correct results.
   # Runs in cache-refresh-only mode for its two cache entries: the SF=1 dataset,
   # which is expensive to regenerate, and main's shared `java-maven` entry. Only
@@ -784,6 +824,11 @@ jobs:
             ~/.m2/repository
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   # TPC-DS correctness tests - verifies benchmark queries produce correct results.
   # The three join strategies run sequentially in one job so the project is built
@@ -894,3 +939,8 @@ jobs:
             ~/.m2/repository
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group

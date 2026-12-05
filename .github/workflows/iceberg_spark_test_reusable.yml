@@ -120,6 +120,11 @@ jobs:
           path: native/target/ci/libcomet.so
           retention-days: 1
 
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
+
   iceberg-spark:
     needs: build-native
     strategy:
@@ -194,6 +199,10 @@ jobs:
             apache-iceberg/**/build/test-results/test/*.xml
             apache-iceberg/build/comet-iceberg-writes/*.jsonl
           retention-days: 7
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   iceberg-spark-shard-coverage:
     needs: iceberg-spark
@@ -219,6 +228,10 @@ jobs:
         run: |
           python3 dev/ci/summarize-iceberg-writes.py --title "iceberg-spark, all shards" \
             iceberg-shard-reports
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   iceberg-spark-extensions:
     needs: build-native
@@ -282,6 +295,10 @@ jobs:
           path: apache-iceberg/build/comet-iceberg-writes/*.jsonl
           if-no-files-found: ignore
           retention-days: 7
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
 
   iceberg-spark-runtime:
     needs: build-native
@@ -333,3 +350,7 @@ jobs:
           ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 ./gradlew -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
             :iceberg-spark:iceberg-spark-runtime-${{ inputs.spark-short }}_${{ inputs.scala }}:integrationTest \
             -Pquick=true -x javadoc
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group

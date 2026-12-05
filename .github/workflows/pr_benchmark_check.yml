@@ -92,3 +92,8 @@ jobs:
             ~/.m2/repository
             /root/.m2/repository
           key: ${{ runner.os }}-benchmark-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Cancel merge queue run on failure
+        if: failure() && github.event_name == 'merge_group'
+        continue-on-error: true
+        uses: ./.github/actions/cancel-merge-group
