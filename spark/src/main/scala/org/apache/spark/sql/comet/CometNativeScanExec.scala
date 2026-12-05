@@ -30,6 +30,7 @@ import org.apache.spark.sql.comet.shims.ShimStreamSourceAwareSparkPlan
 import org.apache.spark.sql.execution.{ScalarSubquery => ExecScalarSubquery, _}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
@@ -182,30 +183,35 @@ case class CometNativeScanExec(
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
       val base = nativeOp.getNativeScan.getCommon
-      val scalarSubqueryFilters = dataFilters
-        .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
-      scalarSubqueryFilters.foreach { f =>
-        f.foreach {
-          case s: ExecScalarSubquery =>
-            s.updateResult()
-          case _ =>
-        }
-      }
-      val resolvedFilters = scalarSubqueryFilters
-        .map(_.transform { case s: ExecScalarSubquery =>
-          Literal.create(s.eval(null), s.dataType)
-        })
-      if (resolvedFilters.nonEmpty) {
-        val commonBuilder = base.toBuilder
-        commonBuilder.setHasDataFilters(true)
-        for (filter <- resolvedFilters) {
-          exprToProto(filter, output) match {
-            case Some(proto) => commonBuilder.addDataFilters(proto)
+      if (relation.sparkSession.sessionState.conf.getConf(
+          SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED)) {
+        val scalarSubqueryFilters = dataFilters
+          .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
+        scalarSubqueryFilters.foreach { f =>
+          f.foreach {
+            case s: ExecScalarSubquery =>
+              s.updateResult()
             case _ =>
-              logWarning(s"Could not serialize resolved scalar subquery filter: $filter")
           }
         }
-        commonBuilder.build().toByteArray
+        val resolvedFilters = scalarSubqueryFilters
+          .map(_.transform { case s: ExecScalarSubquery =>
+            Literal.create(s.eval(null), s.dataType)
+          })
+        if (resolvedFilters.nonEmpty) {
+          val commonBuilder = base.toBuilder
+          commonBuilder.setHasDataFilters(true)
+          for (filter <- resolvedFilters) {
+            exprToProto(filter, output) match {
+              case Some(proto) => commonBuilder.addDataFilters(proto)
+              case _ =>
+                logWarning(s"Could not serialize resolved scalar subquery filter: $filter")
+            }
+          }
+          commonBuilder.build().toByteArray
+        } else {
+          base.toByteArray
+        }
       } else {
         base.toByteArray
       }

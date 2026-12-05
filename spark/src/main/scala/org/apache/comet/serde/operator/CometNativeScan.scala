@@ -137,6 +137,17 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
         s"Full native scan disabled because ${COMET_EXEC_ENABLED.key} disabled")
     }
 
+    // Spark's FileSourceScanExec passes `relation.sparkSession` to ParquetFileFormat, so reader
+    // settings follow the relation's owning session rather than the querying session.
+    val relationConf = scanExec.relation.sparkSession.sessionState.conf
+
+    if (relationConf.getConf(SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION)) {
+      withFallbackReason(
+        scanExec,
+        "Native Parquet scan does not support " +
+          s"${SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key}=true")
+    }
+
     // AQE DPP (SubqueryAdaptiveBroadcastExec) is converted to CometSubqueryBroadcastExec
     // by CometPlanAdaptiveDynamicPruningFilters (queryStageOptimizerRule).
     // Non-AQE DPP (SubqueryBroadcastExec/SubqueryExec) is converted by
@@ -166,7 +177,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     // requested one, and whose siblings are therefore the requested ones, is read positionally.
     // A DataFrame analyzed case-sensitively gets such a schema past the analyzer (#6136). Not in
     // CometScanTypeChecker, which also gates Iceberg scans that resolve fields by id.
-    if (!SQLConf.get.caseSensitiveAnalysis &&
+    if (!relationConf.caseSensitiveAnalysis &&
       DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(scanExec.requiredSchema)) {
       withFallbackReason(
         scanExec,
@@ -185,7 +196,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       // are not visible in the logical Variant schema at planning time.
       // TODO: Remove this guard once the native reader receives these settings and applies
       // Spark's timestamp inference to shredded Variant children.
-      if (SQLConf.get.legacyParquetNanosAsLong || !SQLConf.get.parquetInferTimestampNTZEnabled) {
+      if (relationConf.legacyParquetNanosAsLong || !relationConf.parquetInferTimestampNTZEnabled) {
         withFallbackReason(
           scanExec,
           "Native Variant scans require default Parquet timestamp inference")
@@ -201,12 +212,12 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       nativeDataSchema(
         scanExec.relation.dataSchema,
         scanExec.requiredSchema,
-        scanExec.conf.resolver)
+        relationConf.resolver)
 
     // Spark clips only required roots, but native root remapping sees every serialized root.
     // An unread alias with the same id can take a required root's value. The type checker only
     // sees requiredSchema, so also check the required roots against the actual serialized schema.
-    if (CometParquetUtils.readFieldId(scanExec.conf) &&
+    if (CometParquetUtils.readFieldId(relationConf) &&
       DataTypeSupport.hasDuplicateFieldIds(
         serializedDataSchema.fields,
         scanExec.requiredSchema.fieldNames.toSet)) {
@@ -274,6 +285,8 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
           return None
       }
 
+    // Match Spark's FileSourceScanExec, which passes `relation.sparkSession` to
+    // ParquetFileFormat.buildReaderWithPartitionValues rather than the planning session.
     buildNativeScanCommon(
       source = scan.simpleStringWithNodeId(),
       output = scan.output,
@@ -284,7 +297,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       dataFilters = scan.supportedDataFilters,
       objectStoreOptions = objectStoreOptions,
       hadoopConf = hadoopConf,
-      conf = scan.conf) match {
+      conf = scan.relation.sparkSession.sessionState.conf) match {
       case Some(commonBuilder) =>
         // Sink operators don't have children
         builder.clearChildren()

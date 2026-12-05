@@ -38,11 +38,12 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
+import org.apache.spark.sql.{AnalysisException, CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.comet.{CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.util.Utils
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
@@ -3294,6 +3295,148 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
     rows.foreach { row =>
       val date = row.getDate(0)
       assert(date.toLocalDate.getYear < 1582, s"Expected date before 1582, got $date")
+    }
+  }
+
+  private def writeMillisCrossSessionFixture(path: Path): Unit = {
+    val schema = MessageTypeParser.parseMessageType("""
+      |message root {
+      |  optional int64 id;
+      |  optional int64 match_id;
+      |  optional int64 ts (TIMESTAMP_MILLIS);
+      |  optional group s {
+      |    optional int32 k;
+      |    optional int64 ts (TIMESTAMP_MILLIS);
+      |  }
+      |}
+      |""".stripMargin.replace("\r\n", "\n").trim)
+    val writer = createParquetWriter(schema, path)
+    try {
+      val row0 = new SimpleGroup(schema)
+      row0.add(0, 0L)
+      row0.add(1, 0L)
+      row0.add(2, 0L)
+      val s0 = row0.addGroup(3)
+      s0.add(0, 0)
+      s0.add(1, 0L)
+      writer.write(row0)
+
+      val row1 = new SimpleGroup(schema)
+      row1.add(0, 1L)
+      row1.add(1, 0L)
+      row1.add(2, 9223372036854776L)
+      val s1 = row1.addGroup(3)
+      s1.add(0, 1)
+      s1.add(1, 9223372036854776L)
+      writer.write(row1)
+    } finally {
+      writer.close()
+    }
+  }
+
+  test(
+    "V1 native scan matches Spark case sensitivity for global temp view from another session") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "part-r-0.parquet")
+      writeMillisCrossSessionFixture(path)
+
+      Seq((true, false), (false, true)).foreach { case (ownerCaseSensitive, queryCaseSensitive) =>
+        val owner = spark.newSession()
+        val viewName = s"millis_case_${ownerCaseSensitive}_$queryCaseSensitive"
+        owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
+        owner.conf.set(SQLConf.SESSION_LOCAL_TIMEZONE.key, "UTC")
+        owner.conf.set(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key, "true")
+        owner.conf.set(SQLConf.CASE_SENSITIVE.key, ownerCaseSensitive.toString)
+        owner.read
+          .schema("id long, match_id long, TS timestamp")
+          .parquet(path.toString)
+          .createOrReplaceGlobalTempView(viewName)
+        try {
+          withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+            SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true",
+            SQLConf.CASE_SENSITIVE.key -> queryCaseSensitive.toString) {
+            // SQL analysis must retain the querying session's case sensitivity.
+            if (queryCaseSensitive) {
+              assertThrows[AnalysisException] {
+                spark.sql(s"SELECT ts FROM global_temp.$viewName")
+              }
+            } else {
+              val lowerQuery = s"SELECT ts FROM global_temp.$viewName WHERE id <=> match_id"
+              checkSparkAnswerAndOperator(spark.sql(lowerQuery))
+            }
+
+            val query = s"SELECT TS FROM global_temp.$viewName WHERE id <=> match_id"
+            val sparkRows = withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              val sparkDf = spark.sql(query)
+              assert(collect(sparkDf.queryExecution.executedPlan) { case _: FileSourceScanExec =>
+                true
+              }.nonEmpty)
+              sparkDf.collect().toSeq
+            }
+            val cometDf = spark.sql(query)
+            assert(collect(cometDf.queryExecution.executedPlan) { case _: CometNativeScanExec =>
+              true
+            }.nonEmpty)
+            val cometRows = cometDf.collect().toSeq
+            val expected = Seq(Row(if (ownerCaseSensitive) null else new Timestamp(0L)))
+            assert(sparkRows == expected)
+            assert(cometRows == expected)
+          }
+        } finally {
+          spark.catalog.dropGlobalTempView(viewName)
+        }
+      }
+    }
+  }
+
+  test("V1 native scan matches Spark filter pushdown for global temp view from another session") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "part-r-0.parquet")
+      writeMillisCrossSessionFixture(path)
+
+      Seq((true, false), (false, true)).foreach { case (ownerPushdown, queryPushdown) =>
+        val owner = spark.newSession()
+        val viewName = s"millis_prune_${ownerPushdown}_$queryPushdown"
+        owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
+        owner.conf.set(SQLConf.SESSION_LOCAL_TIMEZONE.key, "UTC")
+        owner.conf.set(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key, ownerPushdown.toString)
+        owner.read.parquet(path.toString).createOrReplaceGlobalTempView(viewName)
+        try {
+          withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+            SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key -> "parquet",
+            SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> queryPushdown.toString) {
+            val query = s"SELECT s.ts FROM global_temp.$viewName WHERE s.k < 0"
+            val sparkResult = withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              val sparkDf = spark.sql(query)
+              assert(collect(sparkDf.queryExecution.executedPlan) { case _: FileSourceScanExec =>
+                true
+              }.nonEmpty)
+              scala.util.Try(sparkDf.collect().toSeq)
+            }
+            val cometDf = spark.sql(query)
+            assert(collect(cometDf.queryExecution.executedPlan) { case _: CometNativeScanExec =>
+              true
+            }.nonEmpty)
+            val cometResult = scala.util.Try(cometDf.collect().toSeq)
+
+            if (ownerPushdown) {
+              assert(sparkResult.get.isEmpty)
+              assert(cometResult.get.isEmpty)
+            } else {
+              val sparkErr = sparkResult.failed.getOrElse(fail("Spark did not fail"))
+              val cometErr = cometResult.failed.getOrElse(fail("Comet did not fail"))
+              assert(causeChain(sparkErr).exists(e =>
+                e.isInstanceOf[ArithmeticException] && e.getMessage == "long overflow"))
+              assert(causeChain(cometErr).exists(e =>
+                e.isInstanceOf[ArithmeticException] && e.getMessage == "long overflow"))
+            }
+          }
+        } finally {
+          spark.catalog.dropGlobalTempView(viewName)
+        }
+      }
     }
   }
 
