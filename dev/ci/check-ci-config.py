@@ -1801,8 +1801,8 @@ JOB_CONDITION = re.compile(r"^    if:[^\n]*\n(?:      [^\n]*\n)*", re.M)
 JOB_START = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$", re.M)
 CONTEXT_PROPERTY = re.compile(r"\b(?:github|inputs|needs)(?:\.[A-Za-z_][A-Za-z0-9_-]*)+")
 EXPRESSION_NODES = (
-    ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq, ast.NotEq,
-    ast.Constant, ast.Call, ast.Name, ast.Load,
+    ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
+    ast.Compare, ast.Eq, ast.NotEq, ast.Constant, ast.Call, ast.Name, ast.Load,
 )
 
 
@@ -1842,7 +1842,8 @@ def evaluate_condition(text, context):
     expression = " ".join(text.split())
     expression = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", expression)
     expression = CONTEXT_PROPERTY.sub(lambda m: f"_v('{m.group(0)}')", expression)
-    expression = expression.replace("&&", " and ").replace("||", " or ")
+    expression = re.sub(r"!(?!=)", " not ", expression)
+    expression = expression.replace("&&", " and ").replace("||", " or ").strip()
     tree = ast.parse(expression, mode="eval")
     for node in ast.walk(tree):
         if not isinstance(node, EXPRESSION_NODES):
@@ -2037,6 +2038,157 @@ def check_docs_permission_boundary():
     return not failures
 
 
+def check_snapshot_permission_boundary():
+    """Keep snapshot builds and dry runs free of Nexus credentials."""
+    path = WORKFLOWS / "publish_snapshot.yml"
+    jobs = job_blocks(path)
+    failures = []
+    expected_jobs = ("changes", "native", "build", "deploy")
+    for name in expected_jobs:
+        if name not in jobs:
+            failures.append(f"publish_snapshot.yml must define job `{name}`")
+    if failures:
+        for failure in failures:
+            print(f"snapshot permissions: {failure}")
+        return False
+
+    for name in ("changes", "native", "build"):
+        block = jobs[name]
+        if re.search(r"\bsecrets\.|\bNEXUS_USER\b|\bNEXUS_PW\b", block):
+            failures.append(f"job `{name}` must not reference Nexus credentials or secrets")
+
+    for name, block in jobs.items():
+        steps = re.split(r"^      - ", block, flags=re.M)[1:]
+        for step in steps:
+            if re.search(r"uses:\s*actions/checkout@", step):
+                if "persist-credentials: false" not in step:
+                    failures.append(f"every checkout in `{name}` must disable persisted credentials")
+
+    full_text = path.read_text(encoding="utf-8")
+    if re.search(r"inputs\.dry_run\s*&&\s*['\"]['\"]\s*\|\|", full_text):
+        failures.append(
+            "do not use `inputs.dry_run && '' || ...` (empty string is falsy and falls through)"
+        )
+
+    build = jobs["build"]
+    deploy = jobs["deploy"]
+    if not re.search(r"^    permissions:\n      contents: read\n(?=    \S|\Z)", build, re.M):
+        failures.append("build must grant only contents: read")
+    if not re.search(r"^    permissions:\n      contents: read\n(?=    \S|\Z)", deploy, re.M):
+        failures.append("deploy must grant only contents: read")
+    if not re.search(r"^    needs: native$", build, re.M):
+        failures.append("build must depend on native")
+    if not re.search(r"^    needs: build$", deploy, re.M):
+        failures.append("deploy must depend on build")
+
+    failures.extend(
+        condition_failures(
+            path,
+            "changes",
+            [
+                (actions_context("schedule", UPSTREAM), True, "an upstream schedule"),
+                (actions_context("schedule", FORK), False, "a fork schedule"),
+                ({**actions_context("workflow_dispatch", UPSTREAM), "inputs.dry_run": False}, True, "an upstream dispatch"),
+                ({**actions_context("workflow_dispatch", UPSTREAM), "inputs.dry_run": True}, True, "an upstream dry run"),
+                ({**actions_context("workflow_dispatch", FORK), "inputs.dry_run": False}, False, "a fork non-dry-run dispatch"),
+                ({**actions_context("workflow_dispatch", FORK), "inputs.dry_run": True}, True, "a fork dry run"),
+            ],
+        )
+    )
+    failures.extend(
+        condition_failures(
+            path,
+            "deploy",
+            [
+                (actions_context("schedule", UPSTREAM), True, "an upstream schedule"),
+                (actions_context("schedule", FORK), False, "a fork schedule"),
+                ({**actions_context("workflow_dispatch", UPSTREAM), "inputs.dry_run": False}, True, "an upstream publish dispatch"),
+                ({**actions_context("workflow_dispatch", UPSTREAM), "inputs.dry_run": True}, False, "an upstream dry run"),
+                ({**actions_context("workflow_dispatch", FORK), "inputs.dry_run": False}, False, "a fork publish dispatch"),
+                ({**actions_context("workflow_dispatch", FORK), "inputs.dry_run": True}, False, "a fork dry run"),
+            ],
+        )
+    )
+
+    build_steps = re.split(r"^      - ", build, flags=re.M)[1:]
+    build_uploads = [
+        step for step in build_steps
+        if re.search(r"^        uses: \./\.github/actions/upload-artifact-retry$", step, re.M)
+    ]
+    if (len(build_uploads) != 1
+            or re.findall(r"^          name: (.+)$", build_uploads[0], re.M) != ["comet-snapshot-artifacts"]
+            or re.findall(r"^          path: (.+)$", build_uploads[0], re.M) != ["staging/"]):
+        failures.append("build must upload staging/ as comet-snapshot-artifacts")
+    if re.search(r"\./mvnw\b[^\n]*\bdeploy\b", build):
+        failures.append("build must not invoke Maven deploy")
+
+    deploy_steps = re.split(r"^      - ", deploy, flags=re.M)[1:]
+    uses = [re.findall(r"^(?:uses:|        uses:) (\S+)", step, re.M) for step in deploy_steps]
+    runs = [re.findall(r"^(?:run:|        run:)", step, re.M) for step in deploy_steps]
+    if (len(deploy_steps) != 6
+            or len(uses[0]) != 1 or not uses[0][0].startswith("actions/checkout@")
+            or len(uses[1]) != 1 or not uses[1][0].startswith("actions/setup-java@")
+            or uses[2] != ["./.github/actions/maven-bootstrap"]
+            or uses[3] != ["./.github/actions/download-artifact-retry"]
+            or uses[4] or uses[5]
+            or runs[0] or runs[1] or runs[2] or runs[3]
+            or len(runs[4]) != 1 or len(runs[5]) != 1):
+        failures.append("deploy must contain only the expected checkout, setup, download, verify, and deploy-file steps")
+    else:
+        if (not re.search(r"^          ref: \$\{\{ github\.sha \}\}$", deploy_steps[0], re.M)
+                or not re.search(
+                    r"^          sparse-checkout: \|\n"
+                    r"            /mvnw\n"
+                    r"            /\.mvn/\n"
+                    r"            /\.github/actions/download-artifact-retry/\n"
+                    r"            /\.github/actions/maven-bootstrap/$",
+                    deploy_steps[0],
+                    re.M,
+                )
+                or not re.search(r"^          sparse-checkout-cone-mode: false$", deploy_steps[0], re.M)
+                or not re.search(r"^          persist-credentials: false$", deploy_steps[0], re.M)):
+            failures.append(
+                "deploy checkout must sparse-checkout only /mvnw, /.mvn/, and the local retry/bootstrap actions"
+            )
+        if (re.findall(r"^          name: (.+)$", deploy_steps[3], re.M) != ["comet-snapshot-artifacts"]
+                or re.findall(r"^          path: (.+)$", deploy_steps[3], re.M) != ["staged-artifacts"]):
+            failures.append("deploy must download comet-snapshot-artifacts into staged-artifacts")
+        if re.search(r"\bsecrets\.|\bNEXUS_USER\b|\bNEXUS_PW\b", deploy_steps[4]):
+            failures.append("deploy verification step must not receive Nexus credentials")
+        if "sha256sum -c --strict SHA256SUMS" not in deploy_steps[4]:
+            failures.append("deploy must verify SHA256SUMS before publishing")
+        for required in (
+            "org.apache.maven.plugins:maven-deploy-plugin:3.1.2:deploy-file",
+            "-DpomFile=",
+            "-Dfile=",
+            "-Dsources=",
+            "-Dfiles=",
+            "-Dclassifiers=test-sources",
+            "-Dtypes=jar",
+        ):
+            if required not in deploy_steps[5]:
+                failures.append(f"deploy step must pass `{required}` to maven-deploy-plugin:deploy-file")
+        if re.search(r"\./mvnw\b[^\n]*\sdeploy(?:\s|$)", deploy_steps[5]):
+            failures.append("deploy must not run the Maven deploy lifecycle goal")
+
+    if "actions/cache" in deploy:
+        failures.append("deploy must not import build caches via actions/cache")
+
+    build_variants = re.findall(r'"(comet-spark-spark[^"|]+)\|', build)
+    deploy_env_match = re.search(
+        r"^    env:\n      SNAPSHOT_VARIANTS:\s*>-\n((?:        [^\n]+\n)+)", deploy, re.M
+    )
+    deploy_variants = deploy_env_match.group(1).split() if deploy_env_match else []
+    if not build_variants or build_variants != deploy_variants:
+        failures.append(
+            f"build variants {build_variants} must match deploy SNAPSHOT_VARIANTS {deploy_variants}"
+        )
+
+    for failure in failures:
+        print(f"snapshot permissions: {failure}")
+    return not failures
+
+
 if __name__ == "__main__":
     ok = check_change_filters()
     ok = check_event_policy() and ok
@@ -2044,6 +2196,7 @@ if __name__ == "__main__":
     ok = check_event_env() and ok
     ok = check_docs_deploy_guard() and ok
     ok = check_docs_permission_boundary() and ok
+    ok = check_snapshot_permission_boundary() and ok
     ok = check_spark_sql_modules() and ok
     ok = check_linux_test_profiles() and ok
     ok = check_artifact_names() and ok

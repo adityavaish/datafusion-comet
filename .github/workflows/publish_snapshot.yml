@@ -25,12 +25,17 @@
 # and with the same baseline CPU targets as the release (`make core-*-libs`).
 #
 # Credentials come from the NEXUS_USER / NEXUS_PW repository secrets that ASF
-# Infra provisions for snapshot publishing. The parent pom (org.apache:apache)
-# already maps SNAPSHOT deploys to the `apache.snapshots.https` server, so no
-# pom changes are needed.
+# Infra provisions for snapshot publishing. Building and verifying run in the
+# credential-free `build` job, which stages each variant's shaded jar,
+# dependency-reduced flattened pom, sources jar, test-sources jar and a
+# SHA-256 manifest as a workflow artifact. A separate `deploy` job receives the
+# secrets, checks out only the Maven wrapper and retry helpers (no project POMs
+# or build scripts), verifies the manifest and uploads the verified files with
+# `maven-deploy-plugin:deploy-file` without running the Comet Maven lifecycle.
 #
-# A `dry_run` dispatch builds everything, verifies the jars and uploads them as
-# workflow artifacts without touching Nexus. It also works on forks.
+# A `dry_run` dispatch builds and verifies everything, uploads the staged
+# artifact bundle for inspection, and skips `deploy` so no Nexus credentials
+# ever touch any job. It also works on forks.
 
 name: Publish Snapshot
 
@@ -69,6 +74,8 @@ jobs:
       publish: ${{ steps.check.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Skip the scheduled run when main has not changed
         id: check
         run: |
@@ -132,6 +139,8 @@ jobs:
             ca-certificates curl unzip git build-essential gcc-10 g++-10 \
             clang llvm cmake pkg-config libssl-dev default-jdk-headless
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install protoc
         run: |
           curl -sSfL --retry 3 -o protoc.zip \
@@ -174,13 +183,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  deploy:
-    name: Build and deploy snapshot jars
+  build:
+    name: Build and verify snapshot jars
     needs: native
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install JDK
         uses: actions/setup-java@v6
         with:
@@ -201,13 +214,258 @@ jobs:
           path: native-libs
       - name: Bootstrap Maven
         uses: ./.github/actions/maven-bootstrap
-      - name: Configure Maven server credentials
-        if: ${{ !inputs.dry_run }}
+      - name: Build and verify snapshot artifacts
         run: |
+          set -euo pipefail
+          version=$(./mvnw -B -q help:evaluate -Dexpression=project.version -DforceStdout)
+          case "$version" in
+            *-SNAPSHOT) ;;
+            *) echo "Refusing to build non-SNAPSHOT version $version"; exit 1 ;;
+          esac
+          echo "Building $version from $(git rev-parse --short HEAD)"
+
+          check_native_libs() {
+            local jar=$1 arch tmp
+            tmp=$(mktemp -d)
+            for arch in amd64 aarch64; do
+              if ! unzip -p "$jar" "org/apache/comet/linux/$arch/libcomet.so" > "$tmp/libcomet.so"; then
+                echo "$jar is missing linux/$arch/libcomet.so"
+                rm -rf "$tmp"
+                return 1
+              fi
+              if ! cmp -s "$tmp/libcomet.so" "native-libs/libcomet-linux-$arch/libcomet.so"; then
+                echo "$jar linux/$arch/libcomet.so does not match the built native library"
+                rm -rf "$tmp"
+                return 1
+              fi
+            done
+            rm -rf "$tmp"
+          }
+
+          # One build per published variant, as "<artifact id>|<Maven profiles>".
+          # Spark 3.5 is published for Scala 2.12, which downstream benchmarks
+          # still use; 4.0, 4.1 and 4.2 default to Scala 2.13.
+          variants=(
+            "comet-spark-spark3.5_2.12|-Pspark-3.5 -Pscala-2.12"
+            "comet-spark-spark4.0_2.13|-Pspark-4.0"
+            "comet-spark-spark4.1_2.13|-Pspark-4.1"
+            "comet-spark-spark4.2_2.13|-Pspark-4.2"
+          )
+          # The native libraries live in spark/target/classes, so re-copy them
+          # after each clean; the release script
+          # (dev/release/build-release-comet.sh) places them the same way.
+          rm -rf staging
+          mkdir -p staging
+          for entry in "${variants[@]}"; do
+            artifact_id="${entry%%|*}"
+            profiles="${entry#*|}"
+            echo "::group::Build with $profiles"
+            ./mvnw -B -q clean
+            # maven-clean-plugin does not remove dependency-reduced-pom.xml.
+            rm -f spark/dependency-reduced-pom.xml
+            rm -rf ~/.m2/repository/org/apache/datafusion
+            lib_dir=spark/target/classes/org/apache/comet/linux
+            mkdir -p "$lib_dir/amd64" "$lib_dir/aarch64"
+            cp native-libs/libcomet-linux-amd64/libcomet.so "$lib_dir/amd64/"
+            cp native-libs/libcomet-linux-aarch64/libcomet.so "$lib_dir/aarch64/"
+            # Run through install so comet-common's sources jar is available to
+            # maven-shade-plugin and comet-spark-integration runs
+            # dev/ensure-jars-have-correct-contents.sh on the shaded and sources
+            # jars. $profiles is a space-separated list of -P flags, so it must
+            # word-split.
+            # shellcheck disable=SC2086
+            ./mvnw -B install -DskipTests $profiles
+
+            base="${artifact_id}-${version}"
+            built=(spark/target/comet-spark-spark*_*-"$version".jar)
+            if [ "${#built[@]}" -ne 1 ] || [ "${built[0]}" != "spark/target/${base}.jar" ] || [ ! -f "${built[0]}" ]; then
+              echo "Expected spark/target/${base}.jar for $profiles, found: ${built[*]}"
+              exit 1
+            fi
+            check_native_libs "${built[0]}"
+
+            # maven-shade-plugin derives spark/dependency-reduced-pom.xml from
+            # flatten-maven-plugin's .flattened-pom.xml and attaches it as the
+            # module's published POM (no <parent> and no shaded deps).
+            pom="spark/dependency-reduced-pom.xml"
+            sources="spark/target/${base}-sources.jar"
+            test_sources="spark/target/${base}-test-sources.jar"
+            for f in "$pom" "$sources" "$test_sources"; do
+              if [ ! -f "$f" ]; then
+                echo "Expected publishable file $f for $profiles, but it does not exist"
+                exit 1
+              fi
+            done
+
+            dest="staging/${artifact_id}"
+            mkdir -p "$dest"
+            cp "${built[0]}" "$dest/${base}.jar"
+            cp "$pom" "$dest/${base}.pom"
+            cp "$sources" "$dest/${base}-sources.jar"
+            cp "$test_sources" "$dest/${base}-test-sources.jar"
+            echo "::endgroup::"
+          done
+
+          (
+            cd staging
+            find . -mindepth 2 -maxdepth 2 -type f | LC_ALL=C sort | sed 's|^\./||' \
+              | xargs sha256sum > SHA256SUMS
+          )
+          cat staging/SHA256SUMS
+      - name: Upload verified snapshot artifacts
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: comet-snapshot-artifacts
+          path: staging/
+          if-no-files-found: error
+          retention-days: ${{ inputs.dry_run && '7' || '1' }}
+
+  deploy:
+    name: Deploy snapshot artifacts
+    needs: build
+    if: ${{ !inputs.dry_run && github.repository == 'apache/datafusion-comet' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SNAPSHOT_VARIANTS: >-
+        comet-spark-spark3.5_2.12
+        comet-spark-spark4.0_2.13
+        comet-spark-spark4.1_2.13
+        comet-spark-spark4.2_2.13
+    steps:
+      - name: Checkout Maven wrapper and deploy helpers
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /mvnw
+            /.mvn/
+            /.github/actions/download-artifact-retry/
+            /.github/actions/maven-bootstrap/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: 17
+      - name: Bootstrap Maven
+        uses: ./.github/actions/maven-bootstrap
+      - name: Download verified snapshot artifacts
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: comet-snapshot-artifacts
+          path: staged-artifacts
+      - name: Verify staged artifact bundle
+        run: |
+          set -euo pipefail
+          if [ -e pom.xml ] || [ -e spark/pom.xml ]; then
+            echo "Refusing to deploy from a workspace containing project POMs"
+            exit 1
+          fi
+          if [ ! -f staged-artifacts/SHA256SUMS ] || [ -L staged-artifacts/SHA256SUMS ]; then
+            echo "Missing or invalid staged-artifacts/SHA256SUMS"
+            exit 1
+          fi
+          if [ -n "$(find staged-artifacts -type l)" ]; then
+            echo "Refusing to deploy artifact bundle containing symlinks"
+            exit 1
+          fi
+          (cd staged-artifacts && sha256sum -c --strict SHA256SUMS)
+
+          read -ra expected_variants <<< "$SNAPSHOT_VARIANTS"
+          version=""
+          expected_files=()
+          for artifact_id in "${expected_variants[@]}"; do
+            dir="staged-artifacts/${artifact_id}"
+            if [ ! -d "$dir" ]; then
+              echo "Missing variant directory: $dir"
+              exit 1
+            fi
+            poms=("$dir/${artifact_id}"-*.pom)
+            if [ "${#poms[@]}" -ne 1 ] || [ ! -f "${poms[0]}" ]; then
+              echo "Expected one POM in $dir, found: ${poms[*]}"
+              exit 1
+            fi
+            base=$(basename "${poms[0]}" .pom)
+            variant_version="${base#"${artifact_id}"-}"
+            case "$variant_version" in
+              *-SNAPSHOT) ;;
+              *) echo "Refusing to publish non-SNAPSHOT version $variant_version"; exit 1 ;;
+            esac
+            if [ -z "$version" ]; then
+              version="$variant_version"
+            elif [ "$variant_version" != "$version" ]; then
+              echo "Version mismatch: expected $version, found $variant_version for $artifact_id"
+              exit 1
+            fi
+
+            python3 - "${poms[0]}" "$artifact_id" "$version" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          pom_path, expected_artifact_id, expected_version = sys.argv[1:4]
+          root = ET.parse(pom_path).getroot()
+          ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+          if root.find(f"{ns}parent") is not None:
+              sys.exit(f"{pom_path} must not declare a <parent>")
+          group_id = root.findtext(f"{ns}groupId")
+          artifact_id = root.findtext(f"{ns}artifactId")
+          version = root.findtext(f"{ns}version")
+          if (group_id, artifact_id, version) != (
+              "org.apache.datafusion", expected_artifact_id, expected_version
+          ):
+              sys.exit(
+                  f"{pom_path} coordinates {(group_id, artifact_id, version)} "
+                  f"do not match ('org.apache.datafusion', {expected_artifact_id!r}, {expected_version!r})"
+              )
+          for dep in root.findall(f".//{ns}dependency/{ns}artifactId"):
+              if dep.text and dep.text.startswith("comet-common"):
+                  sys.exit(f"{pom_path} still references unpublished {dep.text}")
+          PY
+
+            for suffix in ".jar" ".pom" "-sources.jar" "-test-sources.jar"; do
+              rel="${artifact_id}/${base}${suffix}"
+              if [ ! -f "staged-artifacts/${rel}" ]; then
+                echo "Missing expected file: staged-artifacts/${rel}"
+                exit 1
+              fi
+              expected_files+=("$rel")
+            done
+          done
+
+          actual_files=$(cd staged-artifacts && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort)
+          wanted_files=$(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort)
+          if [ "$actual_files" != "$wanted_files" ]; then
+            echo "Staged artifact file set does not match expected files"
+            diff -u <(printf '%s\n' "$wanted_files") <(printf '%s\n' "$actual_files") || true
+            exit 1
+          fi
+          manifest_files=$(sed -E 's/^[0-9a-f]{64}  //' staged-artifacts/SHA256SUMS | LC_ALL=C sort)
+          if [ "$manifest_files" != "$wanted_files" ]; then
+            echo "SHA256SUMS entries do not match expected files"
+            exit 1
+          fi
+          echo "Verified ${#expected_files[@]} staged files for version $version"
+      - name: Deploy verified snapshot artifacts to Nexus
+        env:
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PW: ${{ secrets.NEXUS_PW }}
+          SNAPSHOT_REPO_URL: https://repository.apache.org/content/repositories/snapshots
+        run: |
+          set -euo pipefail
+          if [ -z "$NEXUS_USER" ] || [ -z "$NEXUS_PW" ]; then
+            echo "NEXUS_USER and NEXUS_PW must both be set for snapshot deployment"
+            exit 1
+          fi
           # Credentials are read from the environment at deploy time rather
           # than written into the file.
-          mkdir -p ~/.m2
-          cat > ~/.m2/settings.xml <<'EOF'
+          settings_file=$(mktemp "${RUNNER_TEMP:-/tmp}/nexus-settings.XXXXXX.xml")
+          trap 'rm -f "$settings_file"' EXIT
+          chmod 600 "$settings_file"
+          cat > "$settings_file" <<'EOF'
           <settings>
             <servers>
               <server>
@@ -218,84 +476,26 @@ jobs:
             </servers>
           </settings>
           EOF
-      - name: Build and ${{ inputs.dry_run && 'install' || 'deploy' }}
-        env:
-          NEXUS_USER: ${{ secrets.NEXUS_USER }}
-          NEXUS_PW: ${{ secrets.NEXUS_PW }}
-          GOAL: ${{ inputs.dry_run && 'install' || 'deploy' }}
-        run: |
-          set -euo pipefail
-          version=$(./mvnw -B -q help:evaluate -Dexpression=project.version -DforceStdout)
-          case "$version" in
-            *-SNAPSHOT) ;;
-            *) echo "Refusing to publish non-SNAPSHOT version $version"; exit 1 ;;
-          esac
-          echo "Publishing $version from $(git rev-parse --short HEAD)"
 
-          check_native_libs() {
-            local jar=$1 lib
-            for lib in linux/amd64 linux/aarch64; do
-              # grep has to read the whole listing. Stopping at the first match
-              # (grep -q) leaves unzip killed by SIGPIPE, which `pipefail` then
-              # reports as a missing library.
-              if ! unzip -l "$jar" | grep -F "org/apache/comet/$lib/libcomet.so" > /dev/null; then
-                echo "$jar is missing $lib/libcomet.so"
-                return 1
-              fi
-            done
-          }
-
-          # One build per published variant. Spark 3.5 is published for
-          # Scala 2.12, which downstream benchmarks still use; 4.0, 4.1 and 4.2
-          # default to Scala 2.13.
-          variants=(
-            "-Pspark-3.5 -Pscala-2.12"
-            "-Pspark-4.0"
-            "-Pspark-4.1"
-            "-Pspark-4.2"
-          )
-          # The native libraries live in spark/target/classes, so re-copy them
-          # after each clean; the release script
-          # (dev/release/build-release-comet.sh) places them the same way.
-          mkdir -p jars
-          for profiles in "${variants[@]}"; do
-            echo "::group::Build with $profiles"
-            ./mvnw -B -q clean
-            lib_dir=spark/target/classes/org/apache/comet/linux
-            mkdir -p "$lib_dir/amd64" "$lib_dir/aarch64"
-            cp native-libs/libcomet-linux-amd64/libcomet.so "$lib_dir/amd64/"
-            cp native-libs/libcomet-linux-aarch64/libcomet.so "$lib_dir/aarch64/"
-            # Package first so the jar can be checked before it is published.
-            # $profiles is a space-separated list of -P flags, so it must
-            # word-split.
-            # shellcheck disable=SC2086
-            ./mvnw -B package -DskipTests $profiles
-            # Only the shaded plugin jar, not the sources or unshaded jars.
-            built=(spark/target/comet-spark-spark*_*-"$version".jar)
-            if [ "${#built[@]}" -ne 1 ] || [ ! -f "${built[0]}" ]; then
-              echo "Expected one plugin jar for $profiles, found: ${built[*]}"
+          read -ra variants <<< "$SNAPSHOT_VARIANTS"
+          for artifact_id in "${variants[@]}"; do
+            dir="staged-artifacts/${artifact_id}"
+            poms=("$dir/${artifact_id}"-*.pom)
+            if [ "${#poms[@]}" -ne 1 ] || [ ! -f "${poms[0]}" ]; then
+              echo "Expected one verified POM in $dir, found: ${poms[*]}"
               exit 1
             fi
-            check_native_libs "${built[0]}"
-            cp "${built[0]}" jars/
-            # The jar passed the check, so publish it. This build reuses the
-            # target directory the check ran against, and the parent pom pins
-            # project.build.outputTimestamp, so it re-creates the same jar.
-            #
-            # Only comet-spark opts in to deploy (see the root pom), so this
-            # publishes its shaded jar, sources jars and pom and nothing else.
-            # Leave -Dmaven.deploy.skip=false off: as a user property it would
-            # override every module's setting.
-            # shellcheck disable=SC2086
-            ./mvnw -B "$GOAL" -DskipTests $profiles
+            base=$(basename "${poms[0]}" .pom)
+            echo "::group::Deploy ${base}"
+            ./mvnw -B -s "$settings_file" \
+              org.apache.maven.plugins:maven-deploy-plugin:3.1.2:deploy-file \
+              -Durl="$SNAPSHOT_REPO_URL" \
+              -DrepositoryId=apache.snapshots.https \
+              -DpomFile="$dir/${base}.pom" \
+              -Dfile="$dir/${base}.jar" \
+              -Dsources="$dir/${base}-sources.jar" \
+              -Dfiles="$dir/${base}-test-sources.jar" \
+              -Dclassifiers=test-sources \
+              -Dtypes=jar
             echo "::endgroup::"
           done
-          ls -l jars
-      - name: Upload jars
-        if: ${{ inputs.dry_run }}
-        uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: comet-snapshot-jars
-          path: jars/*.jar
-          if-no-files-found: error
-          retention-days: 7

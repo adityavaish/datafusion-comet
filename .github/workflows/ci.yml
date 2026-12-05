@@ -253,6 +253,9 @@ jobs:
       - name: Check docs permission boundary
         run: python3 dev/ci/test-docs-permissions.py
 
+      - name: Check snapshot publish boundary
+        run: python3 dev/ci/test-publish-snapshot.py
+
       - name: Install actionlint
         # Pure network, and preflight gates every other job, so a single reset
         # connection here would fail the whole run. Download to a file rather
