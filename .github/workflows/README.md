@@ -388,7 +388,7 @@ umbrella doesn't watch, or operate independently of the rest of CI:
 | `take.yml`              | Issue-comment trigger for `take` / `untake`.                                                            |
 | `label_new_issues.yml`  | Issue trigger to apply `requires-triage`.                                                               |
 | `label_prs_trigger.yml` | Fires on `pull_request` with a read-only token and does nothing; its completion starts `label_prs.yml`. |
-| `label_prs.yml`         | Runs on `workflow_run` from the default branch so it can label pull requests opened from forks.         |
+| `label_prs.yml`         | Runs on `workflow_run` and a schedule from the default branch to label fork and unapproved PRs.         |
 | `ci_fork.yml`           | Runs `ci.yml` on a push to a fork's branch; skipped upstream. See [Fork runs](#fork-runs).              |
 | `fork_ci_status.yml`    | Mirrors a fork's run onto its pull request as `CI (fork)`. See [Fork runs](#fork-runs).                 |
 

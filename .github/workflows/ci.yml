@@ -227,6 +227,9 @@ jobs:
       - name: Check pull request type labeling
         run: node --test dev/ci/pr-type-label.test.mjs
 
+      - name: Check pull request labeling workflow
+        run: node --test dev/ci/label-prs.test.mjs
+
       - name: Check fork CI status bridge
         run: node --test dev/ci/test-fork-ci-status.cjs
 
